@@ -368,6 +368,11 @@ pub enum EngineCommand {
         tracks: Vec<TrackRef>,
         start_index: usize,
     },
+    /// Replace the queue order around the currently active track without interrupting playback.
+    UpdateQueueOrder {
+        tracks: Vec<TrackRef>,
+        current_index: usize,
+    },
     Play,
     Pause {
         release_immediately: bool,

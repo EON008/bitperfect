@@ -15,6 +15,7 @@ import {
   QueueIcon,
   SearchIcon,
   SettingsGearIcon,
+  ShuffleIcon,
   SlidersNavIcon,
   TracksNavIcon,
 } from './components/Icons';
@@ -97,7 +98,11 @@ export default function App() {
   const [snapshot, setSnapshot] = createSignal<PlaybackSnapshot>(EMPTY_SNAPSHOT);
   const [settings, setSettings] = createSignal<AppSettings>(DEFAULT_SETTINGS);
   const [devices, setDevices] = createSignal<AudioDeviceInfo[]>([]);
-  const [queue, setQueue] = createSignal<QueueSnapshot>({ items: [], current_index: null });
+  const [queue, setQueue] = createSignal<QueueSnapshot>({
+    items: [],
+    current_index: null,
+    shuffle_enabled: false,
+  });
 
   const [libSnapshot, setLibSnapshot] = createSignal<LibrarySnapshot>({
     roots: [],
@@ -306,6 +311,16 @@ export default function App() {
     try {
       const ids = tracks.map((t) => t.id);
       const q = await api.playQueueTracks(ids, startIndex);
+      setQueue(q);
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const shuffleTracksSlice = async (tracks: TrackRow[]) => {
+    try {
+      const ids = tracks.map((t) => t.id);
+      const q = await api.shufflePlayTracks(ids);
       setQueue(q);
     } catch (e) {
       reportError(e);
@@ -624,14 +639,24 @@ export default function App() {
                             .filter(Boolean)
                             .join(', ')}
                         </p>
-                        <button
-                          class="btn btn-primary"
-                          disabled={albumTracks().length === 0}
-                          onClick={() => void playTracksSlice(albumTracks(), 0)}
-                        >
-                          <PlayIcon size={11} />
-                          Play album
-                        </button>
+                        <div class="btn-group">
+                          <button
+                            class="btn btn-primary"
+                            disabled={albumTracks().length === 0}
+                            onClick={() => void playTracksSlice(albumTracks(), 0)}
+                          >
+                            <PlayIcon size={11} />
+                            Play album
+                          </button>
+                          <button
+                            class="btn btn-secondary"
+                            disabled={albumTracks().length === 0}
+                            onClick={() => void shuffleTracksSlice(albumTracks())}
+                          >
+                            <ShuffleIcon size={13} />
+                            Shuffle
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -661,14 +686,24 @@ export default function App() {
                       </button>
                       <h2>{artist().name}</h2>
                     </div>
-                    <button
-                      class="btn btn-primary"
-                      disabled={artistTracks().length === 0}
-                      onClick={() => void playTracksSlice(artistTracks(), 0)}
-                    >
-                      <PlayIcon size={11} />
-                      Play all
-                    </button>
+                    <div class="btn-group">
+                      <button
+                        class="btn btn-primary"
+                        disabled={artistTracks().length === 0}
+                        onClick={() => void playTracksSlice(artistTracks(), 0)}
+                      >
+                        <PlayIcon size={11} />
+                        Play all
+                      </button>
+                      <button
+                        class="btn btn-secondary"
+                        disabled={artistTracks().length === 0}
+                        onClick={() => void shuffleTracksSlice(artistTracks())}
+                      >
+                        <ShuffleIcon size={13} />
+                        Shuffle
+                      </button>
+                    </div>
                   </div>
                   <Show when={artistAlbums().length > 0}>
                     <AlbumsGrid albums={artistAlbums()} onSelectAlbum={(al) => void openAlbum(al)} />
@@ -685,13 +720,39 @@ export default function App() {
             </Show>
 
             <Show when={tab() === 'tracks'}>
-              <TracksTable
-                tracks={allTracks()}
-                playlists={playlists()}
-                activeDbTrackId={activeDbTrackId()}
-                onPlayIndex={(trs, i) => void playTracksSlice(trs, i)}
-                onAddToPlaylist={(plId, tid) => void handleAddToPlaylist(plId, tid)}
-              />
+              <div>
+                <div class="view-header">
+                  <h2>
+                    Tracks{' '}
+                    <span class="heading-count mono">{allTracks().length}</span>
+                  </h2>
+                  <div class="btn-group">
+                    <button
+                      class="btn btn-primary"
+                      disabled={allTracks().length === 0}
+                      onClick={() => void playTracksSlice(allTracks(), 0)}
+                    >
+                      <PlayIcon size={11} />
+                      Play all
+                    </button>
+                    <button
+                      class="btn btn-secondary"
+                      disabled={allTracks().length === 0}
+                      onClick={() => void shuffleTracksSlice(allTracks())}
+                    >
+                      <ShuffleIcon size={13} />
+                      Shuffle
+                    </button>
+                  </div>
+                </div>
+                <TracksTable
+                  tracks={allTracks()}
+                  playlists={playlists()}
+                  activeDbTrackId={activeDbTrackId()}
+                  onPlayIndex={(trs, i) => void playTracksSlice(trs, i)}
+                  onAddToPlaylist={(plId, tid) => void handleAddToPlaylist(plId, tid)}
+                />
+              </div>
             </Show>
 
             <Show when={tab() === 'folders'}>
@@ -743,6 +804,9 @@ export default function App() {
                     items.map((it) => it.track),
                     idx,
                   )
+                }
+                onShuffleItems={(items) =>
+                  void shuffleTracksSlice(items.map((it) => it.track))
                 }
                 onRemoveItem={(plId, pos) =>
                   void api
@@ -835,11 +899,15 @@ export default function App() {
         hwVolumeAllowed={settings().output_policy.allow_hardware_volume}
         hwVolumeDb={settings().hardware_volume_db}
         queueDrawerOpen={queueDrawerOpen()}
+        shuffleEnabled={queue().shuffle_enabled}
         onTogglePlay={() => void api.togglePlayPause().catch(reportError)}
         onStop={() => void api.stopPlayback().catch(reportError)}
         onPrev={() => void api.prevTrack().catch(reportError)}
         onNext={() => void api.nextTrack().catch(reportError)}
         onSeek={(secs) => void api.seekSeconds(secs).catch(reportError)}
+        onToggleShuffle={() =>
+          void api.setShuffle(!queue().shuffle_enabled).then(setQueue).catch(reportError)
+        }
         onSelectDevice={(id) => void switchToDeviceAndPlay(id)}
         onSetHwVolumeDb={(db) => {
           setSettings((prev) => ({ ...prev, hardware_volume_db: db }));

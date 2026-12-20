@@ -32,6 +32,10 @@ export const api = {
   getSnapshot: () => invoke<PlaybackSnapshot>('get_snapshot'),
   playQueueTracks: (trackIds: number[], startIndex: number) =>
     invoke<QueueSnapshot>('play_queue_tracks', { trackIds, startIndex }),
+  shufflePlayTracks: (trackIds: number[]) =>
+    invoke<QueueSnapshot>('shuffle_play_tracks', { trackIds }),
+  setShuffle: (enabled: boolean) =>
+    invoke<QueueSnapshot>('set_shuffle', { enabled }),
   playFilePaths: (paths: string[]) => invoke<QueueSnapshot>('play_file_paths', { paths }),
   togglePlayPause: () => invoke<void>('toggle_play_pause'),
   pausePlayback: (releaseImmediately: boolean) =>

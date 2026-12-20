@@ -17,6 +17,7 @@ import {
   PlayIcon,
   PrevIcon,
   QueueIcon,
+  ShuffleIcon,
   SpeakerIcon,
   StopIcon,
   TrayIcon,
@@ -31,11 +32,13 @@ interface TransportBarProps {
   hwVolumeAllowed: boolean;
   hwVolumeDb: number;
   queueDrawerOpen: boolean;
+  shuffleEnabled: boolean;
   onTogglePlay: () => void;
   onStop: () => void;
   onPrev: () => void;
   onNext: () => void;
   onSeek: (secs: number) => void;
+  onToggleShuffle: () => void;
   onSelectDevice: (deviceId: string | null) => void;
   onSetHwVolumeDb: (db: number) => void;
   onOpenSignalPath: () => void;
@@ -152,6 +155,14 @@ export function TransportBar(props: TransportBarProps) {
 
       <div class="transport-center">
         <div class="transport-buttons">
+          <button
+            class={`ctrl-btn ${props.shuffleEnabled ? 'ctrl-active' : ''}`}
+            onClick={() => props.onToggleShuffle()}
+            title={props.shuffleEnabled ? 'Shuffle on' : 'Shuffle off'}
+            aria-pressed={props.shuffleEnabled}
+          >
+            <ShuffleIcon size={15} />
+          </button>
           <button
             class="ctrl-btn"
             onClick={() => props.onPrev()}

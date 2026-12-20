@@ -138,6 +138,7 @@ export interface QueueItemView {
 export interface QueueSnapshot {
   items: QueueItemView[];
   current_index: number | null;
+  shuffle_enabled: boolean;
 }
 
 export interface LibraryRootRow {

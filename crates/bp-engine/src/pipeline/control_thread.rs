@@ -274,6 +274,30 @@ fn handle_engine_command(ctx: &mut ControlState, cmd: EngineCommand) {
                 ctx.telemetry.set_track_bounds(None, 0, 0);
             }
         }
+        EngineCommand::UpdateQueueOrder {
+            tracks,
+            current_index,
+        } => {
+            ctx.queue = tracks;
+            ctx.current_index = if ctx.queue.is_empty() {
+                0
+            } else {
+                current_index.min(ctx.queue.len() - 1)
+            };
+            ctx.telemetry.set_queue_info(
+                if ctx.queue.is_empty() {
+                    None
+                } else {
+                    Some(ctx.current_index)
+                },
+                ctx.queue.len(),
+            );
+            let next_track = ctx.queue.get(ctx.current_index + 1).cloned();
+            let _ = ctx.decode.send(DecodeCommand::UpdateNextTrack {
+                next_track,
+                ram_preload_cap_bytes: ctx.config.ram_preload_cap_bytes,
+            });
+        }
         EngineCommand::Play => {
             start_playback_at(ctx, ctx.current_index, 0);
         }

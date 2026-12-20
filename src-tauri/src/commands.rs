@@ -18,7 +18,9 @@ use bp_library::tags::{
 };
 use tauri::{AppHandle, Emitter, State, ipc::Channel};
 
-use crate::state::{AppSettings, DesktopState, QueueItemView, QueueSnapshot};
+use crate::state::{
+    AppSettings, DesktopState, QueueItemView, QueueSnapshot, shuffle_items_keeping_first,
+};
 use crate::win32::{
     hide_or_destroy_main_window, pick_audio_files_dialog, pick_music_folder_dialog,
 };
@@ -58,8 +60,63 @@ pub fn play_queue_tracks(
     track_ids: Vec<i64>,
     start_index: usize,
 ) -> CmdResult<QueueSnapshot> {
+    let items = build_queue_items_from_track_ids(&state, &track_ids)?;
+    enqueue_and_play(&app, &state, items, start_index)
+}
+
+#[tauri::command]
+pub fn shuffle_play_tracks(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    track_ids: Vec<i64>,
+) -> CmdResult<QueueSnapshot> {
+    let items = build_queue_items_from_track_ids(&state, &track_ids)?;
+    if items.is_empty() {
+        return Err(ui_err(
+            "QUEUE_EMPTY",
+            "No playable audio tracks were found.",
+        ));
+    }
+    state.shuffle_enabled.store(true, Ordering::SeqCst);
+    let seed = state.next_shuffle_seed();
+    let mut shuffled = items.clone();
+    shuffle_items_keeping_first(&mut shuffled, None, seed);
+    let track_refs: Vec<_> = shuffled.iter().map(QueueItemView::to_track_ref).collect();
+
+    if let Ok(mut orig) = state.original_queue_items.lock() {
+        *orig = items;
+    }
+    if let Ok(mut q) = state.queue_items.lock() {
+        *q = shuffled.clone();
+    }
+
+    state
+        .engine_handle
+        .send(EngineCommand::SetQueue {
+            tracks: track_refs,
+            start_index: 0,
+        })
+        .map_err(|e| e.to_ui_error())?;
+    state
+        .engine_handle
+        .send(EngineCommand::Play)
+        .map_err(|e| e.to_ui_error())?;
+
+    let snapshot = QueueSnapshot {
+        items: shuffled,
+        current_index: Some(0),
+        shuffle_enabled: true,
+    };
+    let _ = app.emit("bp://queue-updated", &snapshot);
+    Ok(snapshot)
+}
+
+fn build_queue_items_from_track_ids(
+    state: &DesktopState,
+    track_ids: &[i64],
+) -> CmdResult<Vec<QueueItemView>> {
     let mut items = Vec::with_capacity(track_ids.len());
-    for tid in track_ids {
+    for &tid in track_ids {
         let row = state
             .library
             .db()
@@ -69,7 +126,7 @@ pub fn play_queue_tracks(
         let uid = state.alloc_queue_uid();
         items.push(QueueItemView::from_track_row(uid, &row));
     }
-    enqueue_and_play(&app, &state, items, start_index)
+    Ok(items)
 }
 
 #[tauri::command]
@@ -96,26 +153,141 @@ pub fn enqueue_and_play(
         ));
     }
     let clamped_idx = start_index.min(items.len() - 1);
-    let track_refs: Vec<_> = items.iter().map(QueueItemView::to_track_ref).collect();
+    let shuffle_enabled = state.shuffle_enabled.load(Ordering::SeqCst);
+
+    if let Ok(mut orig) = state.original_queue_items.lock() {
+        *orig = items.clone();
+    }
+
+    let (active_items, effective_start) = if shuffle_enabled && items.len() > 1 {
+        let mut shuffled = items;
+        let seed = state.next_shuffle_seed();
+        shuffle_items_keeping_first(&mut shuffled, Some(clamped_idx), seed);
+        (shuffled, 0)
+    } else {
+        (items, clamped_idx)
+    };
+
+    let track_refs: Vec<_> = active_items
+        .iter()
+        .map(QueueItemView::to_track_ref)
+        .collect();
 
     if let Ok(mut q) = state.queue_items.lock() {
-        *q = items.clone();
+        *q = active_items.clone();
     }
 
     state
         .engine_handle
         .send(EngineCommand::SetQueue {
             tracks: track_refs,
-            start_index: clamped_idx,
+            start_index: effective_start,
         })
+        .map_err(|e| e.to_ui_error())?;
+    state
+        .engine_handle
+        .send(EngineCommand::Play)
         .map_err(|e| e.to_ui_error())?;
 
     let snapshot = QueueSnapshot {
-        items,
-        current_index: Some(clamped_idx),
+        items: active_items,
+        current_index: Some(effective_start),
+        shuffle_enabled,
     };
     let _ = app.emit("bp://queue-updated", &snapshot);
     Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn set_shuffle(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    enabled: bool,
+) -> CmdResult<QueueSnapshot> {
+    state.shuffle_enabled.store(enabled, Ordering::SeqCst);
+
+    let current_items = state
+        .queue_items
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if current_items.is_empty() {
+        let snap = QueueSnapshot {
+            items: Vec::new(),
+            current_index: None,
+            shuffle_enabled: enabled,
+        };
+        let _ = app.emit("bp://queue-updated", &snap);
+        return Ok(snap);
+    }
+
+    let eng = state.engine_handle.snapshot();
+    let active_uid = eng.active_track_id.or_else(|| {
+        eng.queue_index
+            .and_then(|idx| current_items.get(idx).map(|it| it.uid))
+    });
+    let active_cur_idx = active_uid
+        .and_then(|uid| current_items.iter().position(|it| it.uid == uid))
+        .or_else(|| eng.queue_index.filter(|&i| i < current_items.len()));
+
+    let (next_items, next_index) = if enabled {
+        let mut shuffled = current_items;
+        let seed = state.next_shuffle_seed();
+        shuffle_items_keeping_first(&mut shuffled, active_cur_idx, seed);
+        let idx = if active_cur_idx.is_some() {
+            Some(0)
+        } else {
+            eng.queue_index.map(|i| i.min(shuffled.len() - 1))
+        };
+        (shuffled, idx)
+    } else {
+        let orig = state
+            .original_queue_items
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let restored = if orig.is_empty() { current_items } else { orig };
+        let idx = active_uid
+            .and_then(|uid| restored.iter().position(|it| it.uid == uid))
+            .or_else(|| eng.queue_index.map(|i| i.min(restored.len() - 1)));
+        (restored, idx)
+    };
+
+    if let Ok(mut q) = state.queue_items.lock() {
+        *q = next_items.clone();
+    }
+
+    let track_refs: Vec<_> = next_items.iter().map(QueueItemView::to_track_ref).collect();
+    let target_idx = next_index.unwrap_or(0);
+    let is_active_session = !matches!(
+        eng.state,
+        bp_engine::PlaybackState::Stopped | bp_engine::PlaybackState::Error
+    );
+    if is_active_session {
+        state
+            .engine_handle
+            .send(EngineCommand::UpdateQueueOrder {
+                tracks: track_refs,
+                current_index: target_idx,
+            })
+            .map_err(|e| e.to_ui_error())?;
+    } else {
+        state
+            .engine_handle
+            .send(EngineCommand::SetQueue {
+                tracks: track_refs,
+                start_index: target_idx,
+            })
+            .map_err(|e| e.to_ui_error())?;
+    }
+
+    let snap = QueueSnapshot {
+        items: next_items,
+        current_index: next_index,
+        shuffle_enabled: enabled,
+    };
+    let _ = app.emit("bp://queue-updated", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -201,6 +373,7 @@ pub fn get_queue(state: State<'_, Arc<DesktopState>>) -> QueueSnapshot {
     QueueSnapshot {
         items,
         current_index: snap.queue_index,
+        shuffle_enabled: state.shuffle_enabled.load(Ordering::SeqCst),
     }
 }
 
@@ -215,7 +388,33 @@ pub fn play_queue_index(
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    enqueue_and_play(&app, &state, items, index)
+    if items.is_empty() {
+        return Err(ui_err(
+            "QUEUE_EMPTY",
+            "No playable audio tracks were found.",
+        ));
+    }
+    let clamped_idx = index.min(items.len() - 1);
+    let track_refs: Vec<_> = items.iter().map(QueueItemView::to_track_ref).collect();
+    state
+        .engine_handle
+        .send(EngineCommand::SetQueue {
+            tracks: track_refs,
+            start_index: clamped_idx,
+        })
+        .map_err(|e| e.to_ui_error())?;
+    state
+        .engine_handle
+        .send(EngineCommand::Play)
+        .map_err(|e| e.to_ui_error())?;
+
+    let snapshot = QueueSnapshot {
+        items,
+        current_index: Some(clamped_idx),
+        shuffle_enabled: state.shuffle_enabled.load(Ordering::SeqCst),
+    };
+    let _ = app.emit("bp://queue-updated", &snapshot);
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -224,6 +423,7 @@ pub fn remove_queue_index(
     state: State<'_, Arc<DesktopState>>,
     index: usize,
 ) -> CmdResult<QueueSnapshot> {
+    let shuffle_enabled = state.shuffle_enabled.load(Ordering::SeqCst);
     let mut items = state
         .queue_items
         .lock()
@@ -232,15 +432,22 @@ pub fn remove_queue_index(
     if index >= items.len() {
         return Err(ui_err("QUEUE_INDEX", "Queue index out of bounds"));
     }
-    items.remove(index);
+    let removed = items.remove(index);
+    if let Ok(mut orig) = state.original_queue_items.lock() {
+        orig.retain(|it| it.uid != removed.uid);
+    }
     if items.is_empty() {
         if let Ok(mut g) = state.queue_items.lock() {
             g.clear();
+        }
+        if let Ok(mut orig) = state.original_queue_items.lock() {
+            orig.clear();
         }
         let _ = state.engine_handle.send(EngineCommand::Stop);
         let snap = QueueSnapshot {
             items: Vec::new(),
             current_index: None,
+            shuffle_enabled,
         };
         let _ = app.emit("bp://queue-updated", &snap);
         return Ok(snap);
@@ -253,7 +460,27 @@ pub fn remove_queue_index(
     }
     if current_idx == index {
         let next_start = index.min(items.len() - 1);
-        return enqueue_and_play(&app, &state, items, next_start);
+        let track_refs: Vec<_> = items.iter().map(QueueItemView::to_track_ref).collect();
+        state
+            .engine_handle
+            .send(EngineCommand::SetQueue {
+                tracks: track_refs,
+                start_index: next_start,
+            })
+            .map_err(|e| e.to_ui_error())?;
+        if matches!(snap.state, bp_engine::PlaybackState::Playing) {
+            state
+                .engine_handle
+                .send(EngineCommand::Play)
+                .map_err(|e| e.to_ui_error())?;
+        }
+        let res = QueueSnapshot {
+            items,
+            current_index: Some(next_start),
+            shuffle_enabled,
+        };
+        let _ = app.emit("bp://queue-updated", &res);
+        return Ok(res);
     }
     let adjusted = if index < current_idx {
         current_idx.saturating_sub(1)
@@ -261,13 +488,25 @@ pub fn remove_queue_index(
         current_idx
     };
     let track_refs: Vec<_> = items.iter().map(QueueItemView::to_track_ref).collect();
-    let _ = state.engine_handle.send(EngineCommand::SetQueue {
-        tracks: track_refs,
-        start_index: adjusted,
-    });
+    let is_active_session = !matches!(
+        snap.state,
+        bp_engine::PlaybackState::Stopped | bp_engine::PlaybackState::Error
+    );
+    if is_active_session {
+        let _ = state.engine_handle.send(EngineCommand::UpdateQueueOrder {
+            tracks: track_refs,
+            current_index: adjusted,
+        });
+    } else {
+        let _ = state.engine_handle.send(EngineCommand::SetQueue {
+            tracks: track_refs,
+            start_index: adjusted,
+        });
+    }
     let res = QueueSnapshot {
         items,
         current_index: Some(adjusted),
+        shuffle_enabled,
     };
     let _ = app.emit("bp://queue-updated", &res);
     Ok(res)
@@ -281,10 +520,14 @@ pub fn clear_queue(
     if let Ok(mut g) = state.queue_items.lock() {
         g.clear();
     }
+    if let Ok(mut orig) = state.original_queue_items.lock() {
+        orig.clear();
+    }
     let _ = state.engine_handle.send(EngineCommand::Stop);
     let snap = QueueSnapshot {
         items: Vec::new(),
         current_index: None,
+        shuffle_enabled: state.shuffle_enabled.load(Ordering::SeqCst),
     };
     let _ = app.emit("bp://queue-updated", &snap);
     Ok(snap)

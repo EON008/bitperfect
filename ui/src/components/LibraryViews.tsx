@@ -19,6 +19,7 @@ import {
   FolderIcon,
   PlayIcon,
   QueueIcon,
+  ShuffleIcon,
 } from './Icons';
 
 export function AlbumsGrid(props: {
@@ -113,9 +114,16 @@ export function TracksTable(props: {
                   >
                     <Show
                       when={props.activeDbTrackId === track.id}
-                      fallback={track.track_number ?? idx() + 1}
+                      fallback={
+                        <>
+                          <span class="row-num-label">{track.track_number ?? idx() + 1}</span>
+                          <span class="row-play-icon">
+                            <PlayIcon size={11} />
+                          </span>
+                        </>
+                      }
                     >
-                      <PlayIcon size={10} />
+                      <PlayIcon size={11} />
                     </Show>
                   </button>
                 </td>
@@ -254,6 +262,7 @@ export function PlaylistsView(props: {
   onCreatePlaylist: (name: string) => void;
   onDeletePlaylist: (id: number) => void;
   onPlayItems: (items: PlaylistTrackRow[], idx: number) => void;
+  onShuffleItems: (items: PlaylistTrackRow[]) => void;
   onRemoveItem: (playlistId: number, position: number) => void;
   onMoveItem: (playlistId: number, fromIdx: number, toIdx: number) => void;
 }) {
@@ -322,14 +331,24 @@ export function PlaylistsView(props: {
             <>
               <div class="view-header">
                 <h3>{pl().name}</h3>
-                <button
-                  class="btn btn-primary"
-                  disabled={props.items.length === 0}
-                  onClick={() => props.onPlayItems(props.items, 0)}
-                >
-                  <PlayIcon size={11} />
-                  Play playlist
-                </button>
+                <div class="btn-group">
+                  <button
+                    class="btn btn-primary"
+                    disabled={props.items.length === 0}
+                    onClick={() => props.onPlayItems(props.items, 0)}
+                  >
+                    <PlayIcon size={11} />
+                    Play playlist
+                  </button>
+                  <button
+                    class="btn btn-secondary"
+                    disabled={props.items.length === 0}
+                    onClick={() => props.onShuffleItems(props.items)}
+                  >
+                    <ShuffleIcon size={13} />
+                    Shuffle
+                  </button>
+                </div>
               </div>
               <Show
                 when={props.items.length > 0}
@@ -466,9 +485,16 @@ export function QueueView(props: {
                     <button class="row-play-btn" title="Play track" onClick={() => props.onPlayIndex(idx())}>
                       <Show
                         when={props.queue.current_index === idx()}
-                        fallback={idx() + 1}
+                        fallback={
+                          <>
+                            <span class="row-num-label">{idx() + 1}</span>
+                            <span class="row-play-icon">
+                              <PlayIcon size={11} />
+                            </span>
+                          </>
+                        }
                       >
-                        <PlayIcon size={10} />
+                        <PlayIcon size={11} />
                       </Show>
                     </button>
                   </td>

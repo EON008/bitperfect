@@ -167,6 +167,7 @@ impl QueueItemView {
 pub struct QueueSnapshot {
     pub items: Vec<QueueItemView>,
     pub current_index: Option<usize>,
+    pub shuffle_enabled: bool,
 }
 
 /// Managed Tauri global application state.
@@ -177,6 +178,8 @@ pub struct DesktopState {
     pub library: LibraryManager,
     pub settings: Mutex<AppSettings>,
     pub queue_items: Mutex<Vec<QueueItemView>>,
+    pub original_queue_items: Mutex<Vec<QueueItemView>>,
+    pub shuffle_enabled: AtomicBool,
     pub next_queue_uid: AtomicU64,
     pub window_visible: Arc<AtomicBool>,
     pub devices_dirty: Arc<AtomicBool>,
@@ -193,6 +196,17 @@ impl DesktopState {
         self.next_queue_uid.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Generate a fresh non-zero PRNG seed for queue shuffling.
+    #[must_use]
+    pub fn next_shuffle_seed(&self) -> u64 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64);
+        let salt = self.alloc_queue_uid().wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        nanos ^ salt ^ 0x94D0_49BB_1331_11EB
+    }
+
     /// Resolve display metadata for the active queue entry if present.
     #[must_use]
     pub fn find_queue_item_by_uid(&self, uid: u64) -> Option<QueueItemView> {
@@ -201,6 +215,35 @@ impl DesktopState {
             .ok()
             .and_then(|items| items.iter().find(|it| it.uid == uid).cloned())
     }
+}
+
+/// Fisher-Yates shuffle using SplitMix64. If `keep_index` is `Some`, moves that entry
+/// to index `0` and shuffles the remaining entries behind it.
+pub fn shuffle_items_keeping_first<T>(items: &mut [T], keep_index: Option<usize>, mut seed: u64) {
+    if items.len() <= 1 {
+        return;
+    }
+    let start = match keep_index {
+        Some(idx) if idx < items.len() => {
+            items.swap(0, idx);
+            1
+        }
+        _ => 0,
+    };
+    let slice = &mut items[start..];
+    for i in (1..slice.len()).rev() {
+        let r = splitmix64_next(&mut seed);
+        let j = (r as usize) % (i + 1);
+        slice.swap(i, j);
+    }
+}
+
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// Resolve `%LOCALAPPDATA%\bitperfect` cleanly on Windows without extra dependencies.
@@ -299,6 +342,24 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn shuffle_keeps_active_track_first_and_preserves_all_items() {
+        let mut items: Vec<u64> = (1..=12).collect();
+        shuffle_items_keeping_first(&mut items, Some(4), 0x1234_5678_9ABC_DEF0);
+        assert_eq!(items[0], 5);
+        let mut sorted = items.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (1..=12).collect::<Vec<_>>());
+        assert_ne!(items[1..], [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12]);
+
+        let mut full: Vec<u64> = (1..=12).collect();
+        shuffle_items_keeping_first(&mut full, None, 0xCAFE_BABE_DEAD_BEEF);
+        let mut full_sorted = full.clone();
+        full_sorted.sort_unstable();
+        assert_eq!(full_sorted, (1..=12).collect::<Vec<_>>());
+        assert_ne!(full, (1..=12).collect::<Vec<_>>());
     }
 
     #[cfg(feature = "custom-protocol")]

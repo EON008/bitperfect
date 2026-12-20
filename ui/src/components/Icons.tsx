@@ -356,3 +356,15 @@ export function CheckIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function ShuffleIcon(props: IconProps) {
+  return (
+    <svg {...baseProps(props.size ?? 15, props.class)}>
+      <path d="M2 4.5h2.4c1.3 0 2.1.6 2.9 1.9l1.4 2.2c.8 1.3 1.6 1.9 2.9 1.9H14" />
+      <path d="M11.8 8.5l2.2 2-2.2 2" />
+      <path d="M2 11.5h2.4c1.1 0 1.8-.4 2.4-1.3" />
+      <path d="M9.2 6.8c.6-.9 1.3-1.3 2.4-1.3H14" />
+      <path d="M11.8 3.5l2.2 2-2.2 2" />
+    </svg>
+  );
+}
