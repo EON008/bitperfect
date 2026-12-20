@@ -12,9 +12,14 @@ use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_SHAREMODE_EXCLUSIVE,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, ENDPOINT_HARDWARE_SUPPORT_VOLUME,
-    IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    DEVICE_STATE_ACTIVE, ENDPOINT_HARDWARE_SUPPORT_VOLUME, IAudioClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole,
+    eMultimedia, eRender,
 };
+use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM;
+use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -25,7 +30,7 @@ use windows::core::{HRESULT, HSTRING};
 
 use crate::core::{
     AudioDeviceInfo, EngineError, FormatAdaptation, OutputBackendInfo, OutputModePreference,
-    OutputPolicy, SampleFormat, StreamSpec,
+    OutputPolicy, SampleFormat, StreamSpec, default_channel_mask,
 };
 use crate::output::traits::{
     AudioOutput, NegotiatedFormat, OutputSession, RenderEvent, SessionConfig,
@@ -123,6 +128,64 @@ fn read_device_friendly_name(device: &IMMDevice, fallback: &str) -> String {
     }
 }
 
+fn parse_mix_format_ptr(mix_ptr: *const WAVEFORMATEX) -> Option<StreamSpec> {
+    if mix_ptr.is_null() {
+        return None;
+    }
+    unsafe {
+        let wfx = &*mix_ptr;
+        let channels = wfx.nChannels.max(1);
+        let rate = wfx.nSamplesPerSec.max(8_000);
+        let tag = wfx.wFormatTag;
+        let bits = wfx.wBitsPerSample;
+
+        if tag == 0xFFFE && wfx.cbSize >= 22 {
+            // WAVE_FORMAT_EXTENSIBLE
+            let ext = &*mix_ptr.cast::<WAVEFORMATEXTENSIBLE>();
+            let sub = ext.SubFormat;
+            let valid = ext.Samples.wValidBitsPerSample;
+            let mask = if ext.dwChannelMask != 0 {
+                ext.dwChannelMask
+            } else {
+                default_channel_mask(channels)
+            };
+            let fmt = if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                SampleFormat::F32
+            } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
+                match (bits, valid) {
+                    (16, _) => SampleFormat::I16,
+                    (24, _) => SampleFormat::I24P,
+                    (32, 1..=24) => SampleFormat::I24In32,
+                    (32, _) => SampleFormat::I32,
+                    _ => SampleFormat::I16,
+                }
+            } else {
+                SampleFormat::F32
+            };
+            let valid_bits = if valid > 0 && valid <= fmt.container_bits() {
+                valid
+            } else {
+                fmt.default_valid_bits()
+            };
+            Some(StreamSpec::with_valid_bits(
+                rate, fmt, valid_bits, channels, mask,
+            ))
+        } else {
+            let fmt = if tag == 3 {
+                SampleFormat::F32
+            } else {
+                match bits {
+                    16 => SampleFormat::I16,
+                    24 => SampleFormat::I24P,
+                    32 => SampleFormat::I32,
+                    _ => SampleFormat::F32,
+                }
+            };
+            Some(StreamSpec::new(rate, fmt, channels))
+        }
+    }
+}
+
 fn inspect_device_info(
     device: &IMMDevice,
     default_id: Option<&str>,
@@ -143,39 +206,51 @@ fn inspect_device_info(
     let mut supported_formats = Vec::new();
     let mut supports_exclusive = false;
     let mut max_channels = 2u16;
-    let mut first_exclusive_spec: Option<StreamSpec> = None;
+    let mut mix_spec: Option<StreamSpec> = None;
+    let mut probe_specs: Vec<StreamSpec> = Vec::new();
 
     if let Ok(client) = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) } {
-        // Check Shared mix format for maximum channel hint.
         if let Ok(mix_ptr) = unsafe { client.GetMixFormat() } {
             if !mix_ptr.is_null() {
+                mix_spec = parse_mix_format_ptr(mix_ptr);
                 unsafe {
-                    max_channels = (*mix_ptr).nChannels.max(2);
+                    max_channels = (*mix_ptr).nChannels.max(1);
                     CoTaskMemFree(Some(mix_ptr.cast()));
                 }
             }
         }
 
+        // Probe stereo (2ch), device native mix channel count (e.g. 6ch/8ch/1ch), and mono (1ch)
+        // so mono headsets and surround HDMI/AVRs accurately report Exclusive support.
+        let mut ch_candidates = Vec::new();
+        for ch in [2u16, max_channels, 1u16] {
+            if !ch_candidates.contains(&ch) {
+                ch_candidates.push(ch);
+            }
+        }
+
         for &fmt in STANDARD_PROBE_FORMATS {
             let mut fmt_supported = false;
-            for &rate in STANDARD_PROBE_RATES {
-                let spec = StreamSpec::new(rate, fmt, 2);
-                let wfx = build_waveformat_extensible(spec);
-                let hr = unsafe {
-                    client.IsFormatSupported(
-                        AUDCLNT_SHAREMODE_EXCLUSIVE,
-                        (&raw const wfx).cast(),
-                        None,
-                    )
-                };
-                if hr == S_OK_HR {
-                    supports_exclusive = true;
-                    fmt_supported = true;
-                    if first_exclusive_spec.is_none() {
-                        first_exclusive_spec = Some(spec);
-                    }
-                    if !supported_rates.contains(&rate) {
-                        supported_rates.push(rate);
+            for &ch in &ch_candidates {
+                for &rate in STANDARD_PROBE_RATES {
+                    let spec = StreamSpec::new(rate, fmt, ch);
+                    let wfx = build_waveformat_extensible(spec);
+                    let hr = unsafe {
+                        client.IsFormatSupported(
+                            AUDCLNT_SHAREMODE_EXCLUSIVE,
+                            (&raw const wfx).cast(),
+                            None,
+                        )
+                    };
+                    if hr == S_OK_HR {
+                        supports_exclusive = true;
+                        fmt_supported = true;
+                        if probe_specs.len() < 4 && !probe_specs.contains(&spec) {
+                            probe_specs.push(spec);
+                        }
+                        if !supported_rates.contains(&rate) {
+                            supported_rates.push(rate);
+                        }
                     }
                 }
             }
@@ -185,15 +260,26 @@ fn inspect_device_info(
         }
     }
 
-    // Some Windows drivers (notably Bluetooth A2DP) return S_OK from IsFormatSupported(EXCLUSIVE)
-    // but reject Initialize(EXCLUSIVE) with AUDCLNT_E_UNSUPPORTED_FORMAT. Verify initialization cleanly.
-    if supports_exclusive
-        && let Some(probe_spec) = first_exclusive_spec
-        && !verify_exclusive_initializable(device, probe_spec)
-    {
-        supports_exclusive = false;
-        supported_rates.clear();
-        supported_formats.clear();
+    // Also include mix-format fallback specs (`48 kHz I16` / `mix_spec`) in init verification so
+    // rate-locked endpoints (e.g. 48kHz-only HDMI) aren't misclassified if 44.1kHz failed init.
+    if supports_exclusive {
+        if let Some(ms) = mix_spec {
+            let mix_i16 = StreamSpec::new(ms.sample_rate, SampleFormat::I16, ms.channels);
+            if !probe_specs.contains(&mix_i16) {
+                probe_specs.push(mix_i16);
+            }
+            if !probe_specs.contains(&ms) {
+                probe_specs.push(ms);
+            }
+        }
+        let any_verified = probe_specs
+            .iter()
+            .any(|&spec| verify_exclusive_initializable(device, spec));
+        if !any_verified {
+            supports_exclusive = false;
+            supported_rates.clear();
+            supported_formats.clear();
+        }
     }
 
     supported_rates.sort_unstable();
@@ -322,11 +408,24 @@ impl AudioOutput for WasapiOutput {
                             device_id: id.clone(),
                         })?
                 }
-                None => enumerator
-                    .GetDefaultAudioEndpoint(eRender, eConsole)
-                    .map_err(|_| EngineError::DeviceNotFound {
-                        device_id: "<default>".to_owned(),
-                    })?,
+                None => {
+                    if let Ok(d) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+                        d
+                    } else if let Ok(d) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                        d
+                    } else {
+                        let collection = enumerator
+                            .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+                            .map_err(|_| EngineError::DeviceNotFound {
+                                device_id: "<default>".to_owned(),
+                            })?;
+                        collection
+                            .Item(0)
+                            .map_err(|_| EngineError::DeviceNotFound {
+                                device_id: "<default>".to_owned(),
+                            })?
+                    }
+                }
             };
 
             inspect_device_info(&device, default_id.as_deref())
@@ -377,13 +476,8 @@ impl AudioOutput for WasapiOutput {
             if policy_clone.mode == OutputModePreference::SharedFallback
                 && policy_clone.allow_shared_fallback
             {
-                if requested.sample_format.is_dsd() {
-                    return Err(EngineError::UnsupportedHardwareFormat {
-                        device: dev_name,
-                        requested,
-                    });
-                }
                 return negotiate_shared_format(
+                    &device,
                     &client,
                     requested,
                     supports_hardware_volume,
@@ -424,15 +518,31 @@ impl AudioOutput for WasapiOutput {
                         | EngineError::ExclusiveModeNotAllowed
                         | EngineError::DeviceInvalidated
                 ) {
+                    if policy_clone.allow_shared_fallback
+                        && !matches!(mapped, EngineError::DeviceInvalidated)
+                        && let Ok(shared) = negotiate_shared_format(
+                            &device,
+                            &client,
+                            requested,
+                            supports_hardware_volume,
+                            &dev_name,
+                        )
+                    {
+                        return Ok(shared);
+                    }
                     return Err(mapped);
                 }
                 last_err = Some(mapped);
             }
 
-            if policy_clone.allow_shared_fallback && !requested.sample_format.is_dsd() {
-                if let Ok(shared) =
-                    negotiate_shared_format(&client, requested, supports_hardware_volume, &dev_name)
-                {
+            if policy_clone.allow_shared_fallback {
+                if let Ok(shared) = negotiate_shared_format(
+                    &device,
+                    &client,
+                    requested,
+                    supports_hardware_volume,
+                    &dev_name,
+                ) {
                     return Ok(shared);
                 }
             }
@@ -455,48 +565,113 @@ impl AudioOutput for WasapiOutput {
     }
 }
 
+fn verify_shared_initializable(device: &IMMDevice, spec: StreamSpec) -> bool {
+    let wfx = build_waveformat_extensible(spec);
+    let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
+        return false;
+    };
+    let res = unsafe {
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            200_000,
+            0,
+            (&raw const wfx).cast(),
+            None,
+        )
+    };
+    res.is_ok()
+}
+
 unsafe fn negotiate_shared_format(
+    device: &IMMDevice,
     client: &IAudioClient,
     requested: StreamSpec,
     supports_hardware_volume: bool,
     dev_name: &str,
 ) -> Result<NegotiatedFormat, EngineError> {
-    if requested.sample_format.is_dsd() {
+    let mix_ptr = unsafe { client.GetMixFormat() }.map_err(|e| EngineError::ComError {
+        context: "IAudioClient::GetMixFormat".to_owned(),
+        hresult: e.code().0,
+    })?;
+    let mix_spec = parse_mix_format_ptr(mix_ptr);
+    if !mix_ptr.is_null() {
+        unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+    }
+
+    let mix = mix_spec.unwrap_or_else(|| StreamSpec::new(48_000, SampleFormat::F32, 2));
+    let mut chosen = mix;
+
+    if !requested.sample_format.is_dsd() {
+        let out_fmt = match requested.sample_format {
+            SampleFormat::I24P => SampleFormat::I24In32,
+            other => other,
+        };
+        let mut candidates = Vec::new();
+        // Prefer exact source channel count when supported cleanly via Windows AUTOCONVERTPCM.
+        if requested.channels == mix.channels {
+            candidates.push(StreamSpec::with_valid_bits(
+                requested.sample_rate,
+                out_fmt,
+                requested.valid_bits_per_sample,
+                requested.channels,
+                requested.channel_mask,
+            ));
+            candidates.push(StreamSpec::with_valid_bits(
+                requested.sample_rate,
+                mix.sample_format,
+                mix.valid_bits_per_sample,
+                mix.channels,
+                mix.channel_mask,
+            ));
+        }
+        // Always include the endpoint's exact Windows Shared mix format as the guaranteed fallback.
+        candidates.push(mix);
+
+        for cand in candidates {
+            if cand == mix || verify_shared_initializable(device, cand) {
+                chosen = cand;
+                break;
+            }
+        }
+    }
+
+    if chosen != mix && !verify_shared_initializable(device, chosen) {
+        chosen = mix;
+    }
+
+    // Double check even `mix` opens cleanly; otherwise report structured format failure.
+    if !verify_shared_initializable(device, chosen) {
         return Err(EngineError::UnsupportedHardwareFormat {
             device: dev_name.to_owned(),
             requested,
         });
     }
-    let mix_ptr = unsafe { client.GetMixFormat() }.map_err(|e| EngineError::ComError {
-        context: "IAudioClient::GetMixFormat".to_owned(),
-        hresult: e.code().0,
-    })?;
-    if !mix_ptr.is_null() {
-        unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+
+    let mut reasons =
+        vec!["Opt-in WASAPI Shared mode passes through Windows audio mixer".to_owned()];
+    if requested.sample_format.is_dsd() {
+        reasons.push("DSD stream decimated to PCM for Shared/non-DoP endpoint".to_owned());
+    }
+    if chosen.channels != requested.channels {
+        reasons.push(format!(
+            "Channel layout adapted ({} ch -> {} ch)",
+            requested.channels, chosen.channels
+        ));
+    }
+    if chosen.sample_rate != requested.sample_rate {
+        reasons.push(format!(
+            "Sample rate converted ({} Hz -> {} Hz)",
+            requested.sample_rate, chosen.sample_rate
+        ));
     }
 
-    // Opt-in Shared fallback uses `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` at `Initialize`, keeping
-    // integer sources in native integer lanes (`I24P` -> `I24In32` for Windows engine alignment)
-    // while honestly marking the stream `NonBitPerfect`.
-    let out_fmt = match requested.sample_format {
-        SampleFormat::I24P | SampleFormat::DoP24 => SampleFormat::I24In32,
-        other => other,
-    };
-    let target_spec = StreamSpec::with_valid_bits(
-        requested.sample_rate,
-        out_fmt,
-        requested.valid_bits_per_sample,
-        requested.channels,
-        requested.channel_mask,
-    );
     Ok(NegotiatedFormat {
         requested_spec: requested,
-        output_spec: target_spec,
+        output_spec: chosen,
         backend: OutputBackendInfo::WasapiShared,
         adaptation: FormatAdaptation::LossyToPcm,
         supports_hardware_volume,
-        non_bitperfect_reasons: vec![
-            "Opt-in WASAPI Shared mode passes through Windows audio mixer".to_owned(),
-        ],
+        non_bitperfect_reasons: reasons,
     })
 }

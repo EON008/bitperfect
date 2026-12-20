@@ -7,18 +7,21 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 
-use crate::core::{EngineError, SampleFormat, StreamSpec, TrackRef, TransportMode};
-use crate::decoder::{AudioTrackReader, CompressedPrefetchCache, ResolvedMediaBytes};
+use crate::core::{EngineError, FormatAdaptation, StreamSpec, TrackRef, TransportMode};
+use crate::decoder::{
+    AudioTrackReader, CompressedPrefetchCache, FallbackAdapter, ResolvedMediaBytes,
+};
 use crate::pipeline::block::{AudioBlock, BlockFlags, DecodeChannels};
 
 /// Commands sent from the Control Thread to the Decode Thread.
 #[derive(Debug)]
 pub enum DecodeCommand {
-    /// Start decoding `track` at `target_frame` targeting negotiated hardware `output_format`.
+    /// Start decoding `track` at `target_frame` targeting negotiated hardware `output_spec`.
     StartDecoding {
         track: TrackRef,
         next_track: Option<TrackRef>,
-        output_format: SampleFormat,
+        output_spec: StreamSpec,
+        adaptation: FormatAdaptation,
         allow_lossy_float_to_int: bool,
         target_frame: u64,
         generation: u64,
@@ -29,7 +32,8 @@ pub enum DecodeCommand {
     ContinuePendingNext {
         track: TrackRef,
         next_track: Option<TrackRef>,
-        output_format: SampleFormat,
+        output_spec: StreamSpec,
+        adaptation: FormatAdaptation,
         allow_lossy_float_to_int: bool,
         generation: u64,
     },
@@ -41,7 +45,8 @@ pub enum DecodeCommand {
     /// Seek inside the currently active track under a bumped `generation`.
     Seek {
         track: TrackRef,
-        output_format: SampleFormat,
+        output_spec: StreamSpec,
+        adaptation: FormatAdaptation,
         allow_lossy_float_to_int: bool,
         target_frame: u64,
         generation: u64,
@@ -104,12 +109,33 @@ struct ActiveSession {
     reader: AudioTrackReader,
     next_track: Option<TrackRef>,
     preopened_next: Option<PreopenedTrack>,
-    output_format: SampleFormat,
+    output_spec: StreamSpec,
+    adaptation: FormatAdaptation,
     allow_lossy_float_to_int: bool,
+    fallback: Option<FallbackAdapter>,
     generation: u64,
     ram_preload_cap_bytes: u64,
     lookahead_requested: bool,
     paused_for_format_change: bool,
+}
+
+fn make_fallback_adapter(
+    src: StreamSpec,
+    dst: StreamSpec,
+    adaptation: FormatAdaptation,
+) -> Option<FallbackAdapter> {
+    // DoP24 embeds alternating 0x05/0xFA markers over I24P/I24In32 directly in `DsdTrackReader`.
+    if adaptation == FormatAdaptation::DoP24 {
+        return None;
+    }
+    let needs_adapt = src.sample_rate != dst.sample_rate
+        || src.channels != dst.channels
+        || (src.sample_format.is_dsd() && !dst.sample_format.is_dsd());
+    if needs_adapt {
+        Some(FallbackAdapter::new(src, dst))
+    } else {
+        None
+    }
 }
 
 /// Owns the Decode Thread and provides a control channel handle.
@@ -318,22 +344,27 @@ fn run_decode_loop(
             },
         };
 
-        let target_spec = StreamSpec::with_valid_bits(
-            sess.reader.source_spec().sample_rate,
-            sess.output_format,
-            sess.reader.source_spec().valid_bits_per_sample,
-            sess.reader.source_spec().channels,
-            sess.reader.source_spec().channel_mask,
-        );
+        let target_spec = sess.output_spec;
         let max_frames = block.target_frames_for_spec(target_spec);
 
-        let chunk = match sess.reader.read_next_chunk(
-            sess.output_format,
-            sess.allow_lossy_float_to_int,
-            max_frames,
-            &mut block.data,
-        ) {
-            Ok(c) => c,
+        let chunk_res = if let Some(adapter) = sess.fallback.as_mut() {
+            adapter.read_adapted_chunk(&mut sess.reader, max_frames, &mut block.data)
+        } else {
+            sess.reader
+                .read_next_chunk(
+                    target_spec.sample_format,
+                    sess.allow_lossy_float_to_int,
+                    max_frames,
+                    &mut block.data,
+                )
+                .map(|c| {
+                    let fw = c.frames_written;
+                    (c, fw)
+                })
+        };
+
+        let (chunk, src_frames_rep) = match chunk_res {
+            Ok(v) => v,
             Err(err) => {
                 // Keep block safely in `stashed_block` so the 128-slot pool never leaks!
                 block.reset_for_pool();
@@ -362,6 +393,7 @@ fn run_decode_loop(
             block.spec = target_spec;
             block.start_frame = chunk.track_start_frame;
             block.frame_count = 0;
+            block.source_frame_count = 0;
             block.byte_len = 0;
             block.peak_l_bits = 0;
             block.peak_r_bits = 0;
@@ -386,6 +418,7 @@ fn run_decode_loop(
         block.spec = target_spec;
         block.start_frame = chunk.track_start_frame;
         block.frame_count = chunk.frames_written;
+        block.source_frame_count = src_frames_rep;
         block.byte_len = chunk.bytes_written;
         block.peak_l_bits = chunk.peak_l_bits;
         block.peak_r_bits = chunk.peak_r_bits;
@@ -448,6 +481,7 @@ fn advance_to_next_track(
         let transport_mode = sess.reader.transport_mode();
         sess.track = next.clone();
         sess.lookahead_requested = false;
+        sess.fallback = make_fallback_adapter(spec, sess.output_spec, sess.adaptation);
         let _ = events_tx.send(DecodeEvent::GaplessTransition {
             new_track_id: next.id,
             source_spec: spec,
@@ -506,6 +540,7 @@ fn advance_to_next_track(
         sess.track = next.clone();
         sess.reader = next_reader;
         sess.lookahead_requested = false;
+        sess.fallback = make_fallback_adapter(next_spec, sess.output_spec, sess.adaptation);
         let _ = events_tx.send(DecodeEvent::GaplessTransition {
             new_track_id: next.id,
             source_spec: next_spec,
@@ -548,7 +583,8 @@ fn handle_decode_cmd(
         DecodeCommand::StartDecoding {
             track,
             next_track,
-            output_format,
+            output_spec,
+            adaptation,
             allow_lossy_float_to_int,
             target_frame,
             generation,
@@ -569,22 +605,26 @@ fn handle_decode_cmd(
                             return;
                         }
                     }
+                    let src_spec = reader.source_spec();
                     let _ = events_tx.send(DecodeEvent::TrackProbed {
                         track: track.clone(),
-                        source_spec: reader.source_spec(),
+                        source_spec: src_spec,
                         source_codec: reader.source_codec().to_owned(),
                         source_lossless: reader.is_lossless(),
                         total_frames: reader.total_track_frames(),
                         transport_mode: reader.transport_mode(),
                         generation,
                     });
+                    let fallback = make_fallback_adapter(src_spec, output_spec, adaptation);
                     *active = Some(ActiveSession {
                         track,
                         reader,
                         next_track,
                         preopened_next: None,
-                        output_format,
+                        output_spec,
+                        adaptation,
                         allow_lossy_float_to_int,
+                        fallback,
                         generation,
                         ram_preload_cap_bytes,
                         lookahead_requested: false,
@@ -604,7 +644,8 @@ fn handle_decode_cmd(
         DecodeCommand::ContinuePendingNext {
             track,
             next_track,
-            output_format,
+            output_spec,
+            adaptation,
             allow_lossy_float_to_int,
             generation,
         } => {
@@ -612,11 +653,18 @@ fn handle_decode_cmd(
             if let Some(sess) = active.as_mut() {
                 if let Some(pre) = sess.preopened_next.take() {
                     if pre.track.id == track.id && pre.track.path == track.path {
+                        let fallback = make_fallback_adapter(
+                            pre.reader.source_spec(),
+                            output_spec,
+                            adaptation,
+                        );
                         sess.track = track;
                         sess.reader = pre.reader;
                         sess.next_track = next_track;
-                        sess.output_format = output_format;
+                        sess.output_spec = output_spec;
+                        sess.adaptation = adaptation;
                         sess.allow_lossy_float_to_int = allow_lossy_float_to_int;
+                        sess.fallback = fallback;
                         sess.generation = generation;
                         sess.lookahead_requested = false;
                         sess.paused_for_format_change = false;
@@ -627,11 +675,15 @@ fn handle_decode_cmd(
                 let media = prefetch.resolve_or_load(&track.path, ram_cap);
                 match AudioTrackReader::open(&track, media) {
                     Ok(reader) => {
+                        let fallback =
+                            make_fallback_adapter(reader.source_spec(), output_spec, adaptation);
                         sess.track = track;
                         sess.reader = reader;
                         sess.next_track = next_track;
-                        sess.output_format = output_format;
+                        sess.output_spec = output_spec;
+                        sess.adaptation = adaptation;
                         sess.allow_lossy_float_to_int = allow_lossy_float_to_int;
+                        sess.fallback = fallback;
                         sess.generation = generation;
                         sess.lookahead_requested = false;
                         sess.paused_for_format_change = false;
@@ -660,7 +712,8 @@ fn handle_decode_cmd(
         }
         DecodeCommand::Seek {
             track,
-            output_format,
+            output_spec,
+            adaptation,
             allow_lossy_float_to_int,
             target_frame,
             generation,
@@ -678,8 +731,12 @@ fn handle_decode_cmd(
                         *active = None;
                         return;
                     }
-                    sess.output_format = output_format;
+                    let fallback =
+                        make_fallback_adapter(sess.reader.source_spec(), output_spec, adaptation);
+                    sess.output_spec = output_spec;
+                    sess.adaptation = adaptation;
                     sess.allow_lossy_float_to_int = allow_lossy_float_to_int;
+                    sess.fallback = fallback;
                     sess.generation = generation;
                     sess.paused_for_format_change = false;
                     return;
@@ -690,7 +747,8 @@ fn handle_decode_cmd(
                 DecodeCommand::StartDecoding {
                     track,
                     next_track: None,
-                    output_format,
+                    output_spec,
+                    adaptation,
                     allow_lossy_float_to_int,
                     target_frame,
                     generation,

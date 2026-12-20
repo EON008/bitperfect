@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bp_engine::output::wasapi::WasapiOutput;
 use bp_engine::{
     AudioDeviceInfo, AudioOutput, EngineCommand, OutputModePreference, PlaybackSnapshot, UiError,
 };
@@ -293,7 +292,7 @@ pub fn clear_queue(
 
 #[tauri::command]
 pub fn list_audio_devices() -> CmdResult<Vec<AudioDeviceInfo>> {
-    WasapiOutput::new()
+    crate::build_desktop_audio_output()
         .enumerate_devices()
         .map_err(|e| e.to_ui_error())
 }
@@ -363,6 +362,7 @@ pub fn update_settings(
     state: State<'_, Arc<DesktopState>>,
     mut new_settings: AppSettings,
 ) -> CmdResult<AppSettings> {
+    new_settings.settings_version = crate::state::CURRENT_SETTINGS_VERSION;
     if new_settings.output_policy.mode != OutputModePreference::SharedFallback {
         // Explicit policy invariant: SharedFallback requires explicit user opt-in.
         if !new_settings.output_policy.allow_shared_fallback {

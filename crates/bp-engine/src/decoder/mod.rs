@@ -1,6 +1,7 @@
 //! Symphonia & DSD decoding, exact integer packing, DoP v1.1 framing, and compressed RAM prefetching.
 
 pub mod dsd;
+pub mod fallback_dsp;
 pub mod packer;
 pub mod prefetch;
 pub mod reader;
@@ -9,6 +10,7 @@ use std::path::Path;
 
 use crate::core::{EngineError, SampleFormat, StreamSpec, TrackRef, TransportMode};
 pub use dsd::DsdTrackReader;
+pub use fallback_dsp::FallbackAdapter;
 pub use packer::{PackStats, compute_channel_layout, pack_audio_buffer};
 pub use prefetch::{CompressedPrefetchCache, ResolvedMediaBytes, SharedBytes};
 pub use reader::{

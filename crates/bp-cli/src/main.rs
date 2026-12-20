@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use bp_engine::output::CompositeAudioOutput;
 use bp_engine::output::wasapi::WasapiOutput;
 use bp_engine::output::wasapi::watcher::WasapiDeviceWatcher;
 use bp_engine::verify::run_bit_exactness_suite;
@@ -12,6 +13,14 @@ use bp_engine::{
     AudioEngine, AudioOutput, EngineCommand, EngineConfig, LatencyTier, OutputModePreference,
     OutputPolicy, PlaybackState, SignalVerdict, TrackRef,
 };
+
+fn build_cli_output() -> CompositeAudioOutput {
+    #[allow(unused_mut)]
+    let mut backends: Vec<Box<dyn AudioOutput>> = vec![Box::new(WasapiOutput::new())];
+    #[cfg(all(windows, feature = "asio"))]
+    backends.push(Box::new(bp_output_asio::AsioOutput::new()));
+    CompositeAudioOutput::new(backends)
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -39,9 +48,9 @@ fn main() -> ExitCode {
 fn print_usage() {
     println!("bitperfect headless CLI");
     println!("Usage:");
-    println!("  bp-cli devices [--json]");
+    println!("  bp-cli devices [--asio] [--json]");
     println!(
-        "  bp-cli play [--device <id-or-name>] [--poll] [--shared] [--auto-shared] [--silence-ms <0..300>] [--tier low|balanced|safe] <files...>"
+        "  bp-cli play [--device <id-or-name>] [--poll] [--shared] [--auto-shared] [--strict] [--silence-ms <0..300>] [--tier low|balanced|safe] <files...>"
     );
     println!("  bp-cli verify [--json]");
 }
@@ -61,7 +70,7 @@ fn cmd_devices(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let output = WasapiOutput::new();
+    let output = build_cli_output();
     print_devices_result(output.enumerate_devices(), as_json)
 }
 
@@ -94,9 +103,17 @@ fn print_devices_result(
                     } else {
                         "Unity"
                     };
+                    let drv = if dev.id.starts_with("asio:") {
+                        "ASIO"
+                    } else {
+                        "WASAPI"
+                    };
                     println!("{}{def_tag}", dev.name);
                     println!("  id:      {}", dev.id);
-                    println!("  caps:    {excl} | {hw_vol} | max {} ch", dev.max_channels);
+                    println!(
+                        "  caps:    {drv} | {excl} | {hw_vol} | max {} ch",
+                        dev.max_channels
+                    );
                     println!("  rates:   {:?}", dev.supported_sample_rates);
                     println!("  formats: {:?}", dev.supported_formats);
                 }
@@ -169,7 +186,10 @@ fn cmd_verify(args: &[String]) -> ExitCode {
 
 fn cmd_play(args: &[String]) -> ExitCode {
     let mut device_query: Option<String> = None;
-    let mut policy = OutputPolicy::default();
+    let mut policy = OutputPolicy {
+        allow_shared_fallback: true,
+        ..OutputPolicy::default()
+    };
     let mut silence_ms = 100u32;
     let mut tier = LatencyTier::Balanced;
     let mut files: Vec<PathBuf> = Vec::new();
@@ -194,6 +214,9 @@ fn cmd_play(args: &[String]) -> ExitCode {
             }
             "--auto-shared" => {
                 policy.allow_shared_fallback = true;
+            }
+            "--strict" => {
+                policy.allow_shared_fallback = false;
             }
             "--silence-ms" => {
                 idx += 1;
@@ -240,13 +263,23 @@ fn cmd_play(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let wasapi = WasapiOutput::new();
+    let output = build_cli_output();
     let resolved_id = match device_query {
-        Some(ref q) => match wasapi.enumerate_devices() {
-            Ok(list) => list
-                .into_iter()
-                .find(|d| d.id == *q || d.name.to_lowercase().contains(&q.to_lowercase()))
-                .map(|d| d.id),
+        Some(ref q) => match output.enumerate_devices() {
+            Ok(list) => {
+                let q_lower = q.to_lowercase();
+                match list
+                    .into_iter()
+                    .find(|d| d.id == *q || d.name.to_lowercase().contains(&q_lower))
+                    .map(|d| d.id)
+                {
+                    Some(id) => Some(id),
+                    None => {
+                        eprintln!("Audio output device '{q}' not found.");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             Err(e) => {
                 eprintln!("Failed to query devices: {e}");
                 return ExitCode::FAILURE;
@@ -265,7 +298,7 @@ fn cmd_play(args: &[String]) -> ExitCode {
         ..EngineConfig::default()
     };
 
-    let engine = AudioEngine::start(Box::new(wasapi), dev_rx, cfg);
+    let engine = AudioEngine::start(Box::new(output), dev_rx, cfg);
     let handle = engine.handle();
 
     if let Some(id) = resolved_id {

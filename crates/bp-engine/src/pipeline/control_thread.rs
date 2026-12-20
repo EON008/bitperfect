@@ -476,10 +476,12 @@ fn perform_seek(ctx: &mut ControlState, target_frame: u64) {
         .telemetry
         .snapshot()
         .signal_path
-        .is_some_and(|s| s.source_lossless);
+        .is_some_and(|s| s.source_lossless)
+        || neg.adaptation == FormatAdaptation::LossyToPcm;
     if let Err(err) = ctx.decode.send(DecodeCommand::Seek {
         track: track.clone(),
-        output_format: neg.output_spec.sample_format,
+        output_spec: neg.output_spec,
+        adaptation: neg.adaptation,
         allow_lossy_float_to_int,
         target_frame,
         generation: new_gen,
@@ -655,17 +657,14 @@ struct OpenPipelineArgs {
     prefer_continue_pending: bool,
 }
 
-fn candidate_policies(policy: &OutputPolicy, is_dsd: bool) -> Vec<OutputPolicy> {
+fn candidate_policies(policy: &OutputPolicy, _is_dsd: bool) -> Vec<OutputPolicy> {
     let mut list = vec![policy.clone()];
     if policy.mode == OutputModePreference::ExclusiveEvent {
         let mut poll = policy.clone();
         poll.mode = OutputModePreference::ExclusivePoll;
         list.push(poll);
     }
-    if policy.allow_shared_fallback
-        && !is_dsd
-        && policy.mode != OutputModePreference::SharedFallback
-    {
+    if policy.allow_shared_fallback && policy.mode != OutputModePreference::SharedFallback {
         let mut shared = policy.clone();
         shared.mode = OutputModePreference::SharedFallback;
         list.push(shared);
@@ -676,8 +675,16 @@ fn candidate_policies(policy: &OutputPolicy, is_dsd: bool) -> Vec<OutputPolicy> 
 fn is_retryable_mode_error(err: &EngineError, allow_shared: bool) -> bool {
     matches!(
         err,
-        EngineError::UnsupportedHardwareFormat { .. } | EngineError::InvalidDevicePeriod
-    ) || (allow_shared && matches!(err, EngineError::ExclusiveModeNotAllowed))
+        EngineError::UnsupportedHardwareFormat { .. }
+            | EngineError::InvalidDevicePeriod
+            | EngineError::ComError { .. }
+    ) || (allow_shared
+        && matches!(
+            err,
+            EngineError::ExclusiveModeNotAllowed
+                | EngineError::DeviceInUse
+                | EngineError::InvalidState { .. }
+        ))
 }
 
 fn open_pipeline_with_policy_fallback(ctx: &mut ControlState, args: OpenPipelineArgs) {
@@ -725,12 +732,14 @@ fn open_pipeline_with_policy_fallback(ctx: &mut ControlState, args: OpenPipeline
             rc.flush_stale(gen_id);
         }
 
-        let allow_lossy_float_to_int = !args.source_lossless;
+        let allow_lossy_float_to_int =
+            !args.source_lossless || negotiated.adaptation == FormatAdaptation::LossyToPcm;
         let cmd = if args.prefer_continue_pending && attempt_idx == 0 {
             DecodeCommand::ContinuePendingNext {
                 track: args.track.clone(),
                 next_track: args.next_track.clone(),
-                output_format: negotiated.output_spec.sample_format,
+                output_spec: negotiated.output_spec,
+                adaptation: negotiated.adaptation,
                 allow_lossy_float_to_int,
                 generation: gen_id,
             }
@@ -738,7 +747,8 @@ fn open_pipeline_with_policy_fallback(ctx: &mut ControlState, args: OpenPipeline
             DecodeCommand::StartDecoding {
                 track: args.track.clone(),
                 next_track: args.next_track.clone(),
-                output_format: negotiated.output_spec.sample_format,
+                output_spec: negotiated.output_spec,
+                adaptation: negotiated.adaptation,
                 allow_lossy_float_to_int,
                 target_frame: args.target_frame,
                 generation: gen_id,
@@ -866,12 +876,26 @@ fn handle_device_event(ctx: &mut ControlState, ev: DeviceEvent) {
             }
         }
         DeviceEvent::DefaultRenderChanged(maybe_id) => {
-            if ctx.state == PlaybackState::DeviceLost
-                && ctx.selected_device_id.is_none()
-                && maybe_id.is_some()
+            if ctx.selected_device_id.is_none()
+                && let Some(new_def_id) = maybe_id
             {
-                let resume_frame = ctx.resume_frame_on_recover;
-                start_playback_at(ctx, ctx.current_index, resume_frame);
+                let already_on_new = ctx
+                    .active_device
+                    .as_ref()
+                    .is_some_and(|d| d.id == new_def_id);
+                if matches!(
+                    ctx.state,
+                    PlaybackState::Playing | PlaybackState::PausedLocked
+                ) && !already_on_new
+                {
+                    let resume_frame = ctx.telemetry.snapshot().position_frames;
+                    start_playback_at(ctx, ctx.current_index, resume_frame);
+                } else if ctx.state == PlaybackState::DeviceLost {
+                    let resume_frame = ctx.resume_frame_on_recover;
+                    start_playback_at(ctx, ctx.current_index, resume_frame);
+                } else if ctx.state == PlaybackState::Error && !ctx.queue.is_empty() {
+                    start_playback_at(ctx, ctx.current_index, ctx.paused_at_frame);
+                }
             }
         }
     }

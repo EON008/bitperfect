@@ -44,7 +44,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   selected_device_id: null,
   output_policy: {
     mode: 'ExclusiveEvent',
-    allow_shared_fallback: false,
+    allow_shared_fallback: true,
     allow_hardware_volume: false,
     hardware_volume_db: 0,
   },

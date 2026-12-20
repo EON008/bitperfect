@@ -53,7 +53,7 @@ export function SettingsView(props: SettingsViewProps) {
         <div class="card-header">
           <div>
             <h3>Audio Output Endpoint</h3>
-            <p class="card-desc">Select physical DAC endpoint probed via Windows WASAPI.</p>
+            <p class="card-desc">Select physical DAC, Bluetooth/HDMI endpoint (WASAPI), or ASIO driver.</p>
           </div>
           <button class="btn btn-secondary" onClick={() => props.onRefreshDevices()}>
             Refresh Devices
@@ -80,6 +80,9 @@ export function SettingsView(props: SettingsViewProps) {
                   <div class="device-badges">
                     <Show when={dev.is_default}>
                       <span class="badge">DEFAULT</span>
+                    </Show>
+                    <Show when={dev.id.startsWith('asio:')}>
+                      <span class="badge badge-cyan">ASIO</span>
                     </Show>
                     <Show when={dev.supports_exclusive} fallback={<span class="badge badge-amber">SHARED ONLY</span>}>
                       <span class="badge badge-green">EXCLUSIVE</span>
@@ -129,9 +132,11 @@ export function SettingsView(props: SettingsViewProps) {
                 }
               }}
             >
-              <option value="ExclusiveOnly">WASAPI Exclusive Only (Strict Bit-Perfect)</option>
               <option value="ExclusiveAutoShared">
-                WASAPI Exclusive Preferred (Auto Shared Fallback for Bluetooth / Shared-Only)
+                WASAPI Exclusive / ASIO Preferred (Auto Fallback for All Outputs)
+              </option>
+              <option value="ExclusiveOnly">
+                WASAPI Exclusive / ASIO Only (Strict Bit-Perfect — Error on Unsupported)
               </option>
               <option value="ExclusivePoll">WASAPI Exclusive — Timer Polling Fallback</option>
               <option value="SharedAlways">WASAPI Shared — Windows Mixer (Non-Bit-Perfect)</option>
@@ -165,7 +170,7 @@ export function SettingsView(props: SettingsViewProps) {
 
           <Show when={props.settings.output_policy.allow_shared_fallback}>
             <div class="warning-banner">
-              Shared fallback is enabled. Devices without Exclusive support (e.g. Bluetooth) will play via the Windows mixer and show an amber <strong>Non-Bit-Perfect</strong> badge.
+              Auto fallback is enabled: Exclusive / ASIO bit-perfect mode is tried first, and endpoints or formats requiring mixer/channel/rate adaptation play automatically with an amber <strong>Non-Bit-Perfect</strong> badge.
             </div>
           </Show>
 

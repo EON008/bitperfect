@@ -23,7 +23,8 @@ use bp_engine::output::wasapi::backend::{
     DevicePeriods, WasapiClientOps, initialize_with_alignment_recovery,
 };
 use bp_engine::output::{
-    AudioOutput, DeviceEvent, NegotiatedFormat, OutputSession, RenderEvent, SessionConfig,
+    AudioOutput, CompositeAudioOutput, DeviceEvent, NegotiatedFormat, OutputSession, RenderEvent,
+    SessionConfig,
 };
 use bp_engine::pipeline::AudioEngine;
 use bp_engine::pipeline::block::{RenderChannels, TOTAL_POOL_BLOCKS};
@@ -876,4 +877,186 @@ fn shared_only_device_refuses_silent_fallback_and_recovers_on_opt_in() {
     assert!(saw_non_bitperfect);
     engine.shutdown();
     let _ = fs::remove_dir_all(&dir);
+}
+
+struct Stereo48kSharedOnlyOutput {
+    inner: CaptureOutput,
+}
+
+impl AudioOutput for Stereo48kSharedOnlyOutput {
+    fn enumerate_devices(&self) -> Result<Vec<AudioDeviceInfo>, EngineError> {
+        let mut list = self.inner.enumerate_devices()?;
+        for d in &mut list {
+            d.supports_exclusive = false;
+            d.supported_sample_rates = vec![48_000];
+        }
+        Ok(list)
+    }
+
+    fn resolve_device_id(
+        &self,
+        preferred_id: Option<&str>,
+    ) -> Result<AudioDeviceInfo, EngineError> {
+        let mut dev = self.inner.resolve_device_id(preferred_id)?;
+        dev.supports_exclusive = false;
+        Ok(dev)
+    }
+
+    fn negotiate_format(
+        &self,
+        device_id: &str,
+        requested: StreamSpec,
+        _source_lossless: bool,
+        policy: &OutputPolicy,
+    ) -> Result<NegotiatedFormat, EngineError> {
+        if policy.mode == OutputModePreference::SharedFallback && policy.allow_shared_fallback {
+            let mut reasons =
+                vec!["Opt-in WASAPI Shared mode passes through Windows audio mixer".to_owned()];
+            if requested.sample_format.is_dsd() {
+                reasons.push("DSD stream decimated to PCM for Shared/non-DoP endpoint".to_owned());
+            }
+            if requested.channels != 2 {
+                reasons.push(format!(
+                    "Channel layout adapted ({} ch -> 2 ch)",
+                    requested.channels
+                ));
+            }
+            if requested.sample_rate != 48_000 {
+                reasons.push(format!(
+                    "Sample rate converted ({} Hz -> 48000 Hz)",
+                    requested.sample_rate
+                ));
+            }
+            Ok(NegotiatedFormat {
+                requested_spec: requested,
+                output_spec: StreamSpec::new(48_000, SampleFormat::F32, 2),
+                backend: OutputBackendInfo::WasapiShared,
+                adaptation: FormatAdaptation::LossyToPcm,
+                supports_hardware_volume: false,
+                non_bitperfect_reasons: reasons,
+            })
+        } else {
+            Err(EngineError::UnsupportedHardwareFormat {
+                device: format!("Stereo48kSharedOnly ({device_id})"),
+                requested,
+            })
+        }
+    }
+
+    fn open_session(
+        &mut self,
+        config: SessionConfig,
+        channels: RenderChannels,
+        telemetry: Arc<AtomicTelemetry>,
+        events_tx: Sender<RenderEvent>,
+    ) -> Result<Box<dyn OutputSession>, (EngineError, RenderChannels)> {
+        if config.negotiated.backend != OutputBackendInfo::WasapiShared
+            || config.negotiated.output_spec != StreamSpec::new(48_000, SampleFormat::F32, 2)
+        {
+            return Err((
+                EngineError::UnsupportedHardwareFormat {
+                    device: config.device_name,
+                    requested: config.negotiated.output_spec,
+                },
+                channels,
+            ));
+        }
+        self.inner
+            .open_session(config, channels, telemetry, events_tx)
+    }
+}
+
+#[test]
+fn surround_51_and_dsd_adapt_cleanly_on_shared_mix_device() {
+    let dir = temp_test_dir("universal_adapt");
+    let spec_51 = StreamSpec::new(96_000, SampleFormat::I24P, 6);
+    let pcm_51 = generate_counter_pcm(spec_51, 0, 2400);
+    let p_51 = write_file(&dir, "51_96k.wav", &encode_wav_pcm(spec_51, &pcm_51));
+
+    let dsd_bytes = encode_dsf_stereo(2_822_400, &vec![[0xA5u8, 0x5Au8, 0xA5u8, 0x5Au8]; 4096]);
+    let p_dsd = write_file(&dir, "dsd.dsf", &dsd_bytes);
+
+    let inner = CaptureOutput::new(CaptureDeviceProfile::ideal());
+    let sessions_arc = inner.captured_sessions();
+    let (_dev_tx, dev_rx) = unbounded();
+
+    let cfg = EngineConfig {
+        clock_lock_silence_ms: 0,
+        output_policy: OutputPolicy {
+            mode: OutputModePreference::ExclusiveEvent,
+            allow_shared_fallback: true,
+            ..OutputPolicy::default()
+        },
+        ..EngineConfig::default()
+    };
+
+    let engine = AudioEngine::start(Box::new(Stereo48kSharedOnlyOutput { inner }), dev_rx, cfg);
+    let handle = engine.handle();
+    handle
+        .send(EngineCommand::SetQueue {
+            tracks: vec![TrackRef::from_path(1, p_51), TrackRef::from_path(2, p_dsd)],
+            start_index: 0,
+        })
+        .expect("queue");
+    handle.send(EngineCommand::Play).expect("play");
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_ch_adapt = false;
+    let mut saw_dsd_adapt = false;
+    loop {
+        let snap = handle.snapshot();
+        assert_ne!(snap.state, PlaybackState::Error, "{:?}", snap.last_error);
+        if let Some(sp) = snap.signal_path.as_ref() {
+            if let SignalVerdict::NonBitPerfect { reasons } = &sp.verdict {
+                if reasons.iter().any(|r| r.contains("Channel layout adapted")) {
+                    saw_ch_adapt = true;
+                }
+                if reasons.iter().any(|r| r.contains("DSD stream decimated")) {
+                    saw_dsd_adapt = true;
+                }
+            }
+        }
+        if snap.state == PlaybackState::Stopped && sessions_arc.lock().expect("lock").len() >= 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(saw_ch_adapt);
+    assert!(saw_dsd_adapt);
+    let captured = sessions_arc.lock().expect("lock");
+    for sess in captured.iter() {
+        assert_eq!(sess.spec, StreamSpec::new(48_000, SampleFormat::F32, 2));
+    }
+    engine.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn composite_audio_output_routes_across_multiple_backends() {
+    let mut prof1 = CaptureDeviceProfile::ideal();
+    prof1.id = "wasapi-dev-1".to_owned();
+    prof1.name = "Primary WASAPI DAC".to_owned();
+
+    let mut prof2 = CaptureDeviceProfile::ideal();
+    prof2.id = "asio:{11111111-2222-3333-4444-555555555555}".to_owned();
+    prof2.name = "Studio ASIO DAC".to_owned();
+
+    let out1 = CaptureOutput::new(prof1);
+    let out2 = CaptureOutput::new(prof2);
+    let composite = CompositeAudioOutput::new(vec![Box::new(out1), Box::new(out2)]);
+
+    let all = composite.enumerate_devices().expect("enum");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].id, "wasapi-dev-1");
+    assert_eq!(all[1].id, "asio:{11111111-2222-3333-4444-555555555555}");
+
+    let resolved_secondary = composite
+        .resolve_device_id(Some("asio:{11111111-2222-3333-4444-555555555555}"))
+        .expect("resolve secondary");
+    assert_eq!(resolved_secondary.name, "Studio ASIO DAC");
+
+    let missing = composite.resolve_device_id(Some("nonexistent"));
+    assert!(matches!(missing, Err(EngineError::DeviceNotFound { .. })));
 }

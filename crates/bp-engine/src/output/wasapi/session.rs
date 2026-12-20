@@ -1048,11 +1048,29 @@ impl RenderLoopState {
                 let dst_end = dst_start + copy_frames * self.block_align;
                 dst[dst_start..dst_end].copy_from_slice(&blk.data[src_start..src_end]);
 
-                self.pos_map.record_audio(
+                let blk_frames = blk.frame_count.max(1) as u64;
+                let blk_src_frames = if blk.source_frame_count > 0 {
+                    blk.source_frame_count as u64
+                } else {
+                    blk_frames
+                };
+                let (track_off_start, track_slice_len) = if blk_src_frames == blk_frames {
+                    (self.current_block_frame_cursor as u64, copy_frames as u64)
+                } else {
+                    let s0 = ((self.current_block_frame_cursor as u128 * blk_src_frames as u128)
+                        / blk_frames as u128) as u64;
+                    let s1 = (((self.current_block_frame_cursor + copy_frames) as u128
+                        * blk_src_frames as u128)
+                        / blk_frames as u128) as u64;
+                    (s0, s1.saturating_sub(s0).max(1))
+                };
+
+                self.pos_map.record_audio_span(
                     self.stream_frames_written,
                     copy_frames as u64,
                     blk.track_id,
-                    blk.start_frame + self.current_block_frame_cursor as u64,
+                    blk.start_frame + track_off_start,
+                    track_slice_len,
                     blk.peak_l_bits,
                     blk.peak_r_bits,
                 );

@@ -6,7 +6,7 @@ license.workspace = true
 rust-version = "1.85"
 
 [features]
-default = []
+default = ["asio"]
 asio = ["dep:bp-output-asio"]
 
 [lints]

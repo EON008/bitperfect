@@ -14,10 +14,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::win32::{PowerLock, SmtcController};
 
+pub const CURRENT_SETTINGS_VERSION: u32 = 1;
+
 /// Persisted desktop configuration stored in `%LOCALAPPDATA%\bitperfect\settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub settings_version: u32,
     pub selected_device_id: Option<String>,
     pub output_policy: OutputPolicy,
     pub latency_tier: LatencyTier,
@@ -31,9 +35,14 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         let engine_defaults = EngineConfig::default();
+        let mut policy = engine_defaults.output_policy;
+        // Try Bit-Perfect Exclusive/ASIO first, then automatically fall back when an endpoint
+        // or track requires Windows Shared / channel / rate / DSD adaptation.
+        policy.allow_shared_fallback = true;
         Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
             selected_device_id: None,
-            output_policy: engine_defaults.output_policy,
+            output_policy: policy,
             latency_tier: engine_defaults.latency_tier,
             clock_lock_silence_ms: engine_defaults.clock_lock_silence_ms,
             ram_preload_cap_bytes: engine_defaults.ram_preload_cap_bytes,
@@ -62,10 +71,15 @@ impl AppSettings {
     /// Load settings from JSON file, falling back cleanly to defaults if absent or invalid.
     #[must_use]
     pub fn load_or_default(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        let mut cfg = std::fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if cfg.settings_version < CURRENT_SETTINGS_VERSION {
+            cfg.output_policy.allow_shared_fallback = true;
+            cfg.settings_version = CURRENT_SETTINGS_VERSION;
+        }
+        cfg
     }
 
     /// Persist settings atomically to `path`.
@@ -257,6 +271,34 @@ mod tests {
             tr.expected_spec.map(|s| s.sample_format),
             Some(SampleFormat::DoP24)
         );
+    }
+
+    #[test]
+    fn settings_migration_upgrades_v0_and_preserves_v1_strict_choice() -> Result<(), String> {
+        let dir = std::env::temp_dir().join("bp_desktop_settings_mig_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let file = dir.join("settings.json");
+
+        // Pre-v1 settings JSON without `settings_version` upgrades to Auto Shared Fallback.
+        std::fs::write(
+            &file,
+            r#"{"selected_device_id":null,"output_policy":{"mode":"ExclusiveEvent","allow_shared_fallback":false,"allow_hardware_volume":false,"hardware_volume_db":0.0}}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let upgraded = AppSettings::load_or_default(&file);
+        assert_eq!(upgraded.settings_version, CURRENT_SETTINGS_VERSION);
+        assert!(upgraded.output_policy.allow_shared_fallback);
+
+        // Explicit v1 strict Bit-Perfect choice is preserved across restarts.
+        let mut strict = AppSettings::default();
+        strict.output_policy.allow_shared_fallback = false;
+        strict.save_atomic(&file)?;
+        let reloaded = AppSettings::load_or_default(&file);
+        assert!(!reloaded.output_policy.allow_shared_fallback);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[cfg(feature = "custom-protocol")]

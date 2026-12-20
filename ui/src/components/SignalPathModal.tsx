@@ -79,7 +79,11 @@ export function SignalPathModal(props: SignalPathModalProps) {
             <div class="stage-body">
               <div class="stage-title">Volume &amp; DSP Stage</div>
               <div class="stage-meta">{formatVolumeMode(props.report.volume_mode)}</div>
-              <div class="stage-sub">No software gain, no EQ, no hidden resampler</div>
+              <div class="stage-sub">
+                {tone() === 'warn'
+                  ? 'Fallback mixer / format adaptation active (see Signal Integrity Notes below)'
+                  : 'No software gain, no EQ, no hidden resampler'}
+              </div>
             </div>
           </div>
 

@@ -12,5 +12,7 @@ pub use core::{
     SampleFormat, SignalPathReport, SignalVerdict, StreamSpec, TrackRef, TransportMode, UiError,
     VolumeMode, default_channel_mask,
 };
-pub use output::{AudioOutput, DeviceEvent, NegotiatedFormat, OutputSession, RenderEvent};
+pub use output::{
+    AudioOutput, CompositeAudioOutput, DeviceEvent, NegotiatedFormat, OutputSession, RenderEvent,
+};
 pub use pipeline::{AudioEngine, EngineHandle};

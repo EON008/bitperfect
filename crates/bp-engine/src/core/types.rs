@@ -31,7 +31,8 @@ impl SampleFormat {
             Self::I16 => 2,
             Self::I24P => 3,
             Self::I24In32 | Self::I32 | Self::F32 | Self::DoP24 => 4,
-            Self::DsdRaw => 1,
+            // 16 consecutive 1-bit DSD samples per frame/channel (`dsd.rs` / ASIO `DsdRaw`).
+            Self::DsdRaw => 2,
         }
     }
 

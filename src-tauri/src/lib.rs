@@ -8,9 +8,10 @@ mod win32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bp_engine::output::CompositeAudioOutput;
 use bp_engine::output::wasapi::WasapiOutput;
 use bp_engine::output::wasapi::watcher::WasapiDeviceWatcher;
-use bp_engine::{AudioEngine, EngineCommand};
+use bp_engine::{AudioEngine, AudioOutput, EngineCommand};
 use bp_library::LibraryManager;
 use crossbeam_channel::unbounded;
 use tauri::menu::{Menu, MenuItem};
@@ -23,6 +24,16 @@ use crate::telemetry::spawn_telemetry_loop;
 use crate::win32::{
     PowerLock, SmtcController, hide_or_destroy_main_window, show_or_recreate_main_window,
 };
+
+/// Construct the unified desktop audio output router spanning Windows WASAPI and ASIO drivers.
+#[must_use]
+pub fn build_desktop_audio_output() -> CompositeAudioOutput {
+    #[allow(unused_mut)]
+    let mut backends: Vec<Box<dyn AudioOutput>> = vec![Box::new(WasapiOutput::new())];
+    #[cfg(all(windows, feature = "asio"))]
+    backends.push(Box::new(bp_output_asio::AsioOutput::new()));
+    CompositeAudioOutput::new(backends)
+}
 
 /// Initialize `bp-engine`, `bp-library`, Windows SMTC/tray, custom `art:` protocol, and Tauri IPC.
 pub fn run() {
@@ -80,7 +91,7 @@ pub fn run() {
                 });
 
             let engine = AudioEngine::start(
-                Box::new(WasapiOutput::new()),
+                Box::new(build_desktop_audio_output()),
                 eng_dev_rx,
                 engine_config.clone(),
             );

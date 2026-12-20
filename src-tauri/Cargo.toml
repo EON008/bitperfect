@@ -9,8 +9,9 @@ rust-version = "1.92"
 workspace = true
 
 [features]
-default = ["custom-protocol"]
+default = ["custom-protocol", "asio"]
 custom-protocol = ["tauri/custom-protocol"]
+asio = ["dep:bp-output-asio"]
 
 [build-dependencies]
 tauri-build.workspace = true
@@ -18,6 +19,7 @@ tauri-build.workspace = true
 [dependencies]
 bp-engine.workspace = true
 bp-library.workspace = true
+bp-output-asio = { path = "../crates/bp-output-asio", optional = true }
 crossbeam-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true

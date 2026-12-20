@@ -36,6 +36,8 @@ pub struct AudioBlock {
     pub start_frame: u64,
     /// Number of valid interleaved audio frames currently in `data`.
     pub frame_count: usize,
+    /// Number of source-track frames represented by this block (equals `frame_count` when 1:1).
+    pub source_frame_count: usize,
     /// Valid byte count (`frame_count * spec.block_align()`).
     pub byte_len: usize,
     /// UI-only integer peak bits (`f32::to_bits`).
@@ -56,6 +58,7 @@ impl AudioBlock {
             spec: placeholder_spec,
             start_frame: 0,
             frame_count: 0,
+            source_frame_count: 0,
             byte_len: 0,
             peak_l_bits: 0,
             peak_r_bits: 0,
@@ -70,6 +73,7 @@ impl AudioBlock {
         self.track_id = 0;
         self.start_frame = 0;
         self.frame_count = 0;
+        self.source_frame_count = 0;
         self.byte_len = 0;
         self.peak_l_bits = 0;
         self.peak_r_bits = 0;
@@ -105,6 +109,14 @@ pub struct RenderChannels {
 }
 
 impl RenderChannels {
+    /// Construct an empty placeholder pair (used strictly as a panic-free unwind fallback).
+    #[must_use]
+    pub fn empty() -> Self {
+        let (free_tx, _) = RingBuffer::<AudioBlock>::new(0);
+        let (_, ready_rx) = RingBuffer::<AudioBlock>::new(0);
+        Self { ready_rx, free_tx }
+    }
+
     /// Drain all queued blocks with `generation < min_gen` back into `free_tx`.
     /// Because Control bumps/flushes before issuing the next-generation `Seek`, any stale blocks
     /// are returned cleanly without dropping fresh blocks (if a newer block is ever encountered,
@@ -153,6 +165,7 @@ pub struct StreamSegment {
     pub stream_frame_end: u64,
     pub track_id: u64,
     pub track_start_frame: u64,
+    pub track_frame_count: u64,
     pub peak_l_bits: u32,
     pub peak_r_bits: u32,
 }
@@ -175,6 +188,7 @@ impl StreamPositionMap {
                 stream_frame_end: 0,
                 track_id: 0,
                 track_start_frame: 0,
+                track_frame_count: 0,
                 peak_l_bits: 0,
                 peak_r_bits: 0,
             }; 32],
@@ -183,9 +197,7 @@ impl StreamPositionMap {
         }
     }
 
-    /// Record a span of real audio frames written at `[stream_frame_start, stream_frame_start + frames)`.
-    /// Merges adjacent frames belonging to the same continuous track playback so steady playback
-    /// consumes only 1 entry per track.
+    /// Record a 1:1 span of real audio frames written at `[stream_frame_start, stream_frame_start + frames)`.
     pub fn record_audio(
         &mut self,
         stream_frame_start: u64,
@@ -195,20 +207,43 @@ impl StreamPositionMap {
         peak_l_bits: u32,
         peak_r_bits: u32,
     ) {
+        self.record_audio_span(
+            stream_frame_start,
+            frames,
+            track_id,
+            track_start_frame,
+            frames,
+            peak_l_bits,
+            peak_r_bits,
+        );
+    }
+
+    /// Record a span of output frames mapping to `track_frame_count` source track frames.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audio_span(
+        &mut self,
+        stream_frame_start: u64,
+        frames: u64,
+        track_id: u64,
+        track_start_frame: u64,
+        track_frame_count: u64,
+        peak_l_bits: u32,
+        peak_r_bits: u32,
+    ) {
         if frames == 0 {
             return;
         }
         if self.len > 0 {
             let last_idx = (self.head + self.len - 1) % self.entries.len();
             let last = &mut self.entries[last_idx];
-            let expected_track_frame =
-                last.track_start_frame + (last.stream_frame_end - last.stream_frame_start);
+            let expected_track_frame = last.track_start_frame + last.track_frame_count;
             if last.valid
                 && last.track_id == track_id
                 && last.stream_frame_end == stream_frame_start
                 && expected_track_frame == track_start_frame
             {
                 last.stream_frame_end = stream_frame_start + frames;
+                last.track_frame_count += track_frame_count;
                 last.peak_l_bits = peak_l_bits;
                 last.peak_r_bits = peak_r_bits;
                 return;
@@ -221,6 +256,7 @@ impl StreamPositionMap {
             stream_frame_end: stream_frame_start + frames,
             track_id,
             track_start_frame,
+            track_frame_count,
             peak_l_bits,
             peak_r_bits,
         };
@@ -257,10 +293,17 @@ impl StreamPositionMap {
                 return Some((seg.track_id, seg.track_start_frame, 0, 0));
             }
             if dac_stream_frame < seg.stream_frame_end {
-                let offset = dac_stream_frame - seg.stream_frame_start;
+                let offset_out = dac_stream_frame - seg.stream_frame_start;
+                let out_len = (seg.stream_frame_end - seg.stream_frame_start).max(1);
+                let track_offset = if seg.track_frame_count == out_len {
+                    offset_out
+                } else {
+                    ((u128::from(offset_out) * u128::from(seg.track_frame_count))
+                        / u128::from(out_len)) as u64
+                };
                 return Some((
                     seg.track_id,
-                    seg.track_start_frame + offset,
+                    seg.track_start_frame + track_offset,
                     seg.peak_l_bits,
                     seg.peak_r_bits,
                 ));
@@ -269,8 +312,7 @@ impl StreamPositionMap {
 
         if self.len > 0 {
             let last = self.entries[(self.head + self.len - 1) % self.entries.len()];
-            let track_end =
-                last.track_start_frame + (last.stream_frame_end - last.stream_frame_start);
+            let track_end = last.track_start_frame + last.track_frame_count;
             return Some((last.track_id, track_end, 0, 0));
         }
 
