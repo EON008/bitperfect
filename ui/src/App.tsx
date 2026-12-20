@@ -1,6 +1,24 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import { api, artUrl } from './api';
 import {
+  AlbumsNavIcon,
+  ArrowLeftIcon,
+  ArtistsNavIcon,
+  BrandMarkIcon,
+  CloseIcon,
+  DiscIcon,
+  FileAudioIcon,
+  FolderIcon,
+  PlayIcon,
+  PlaylistNavIcon,
+  PlusIcon,
+  QueueIcon,
+  SearchIcon,
+  SettingsGearIcon,
+  SlidersNavIcon,
+  TracksNavIcon,
+} from './components/Icons';
+import {
   AlbumsGrid,
   ArtistsView,
   FoldersView,
@@ -8,6 +26,7 @@ import {
   QueueView,
   TracksTable,
 } from './components/LibraryViews';
+import { QueueDrawer } from './components/QueueDrawer';
 import { SettingsView } from './components/SettingsView';
 import { SignalPathModal } from './components/SignalPathModal';
 import { TransportBar } from './components/TransportBar';
@@ -72,6 +91,9 @@ const EMPTY_SNAPSHOT: PlaybackSnapshot = {
 
 export default function App() {
   const [tab, setTab] = createSignal<NavTab>('albums');
+  const [queueDrawerOpen, setQueueDrawerOpen] = createSignal(
+    typeof window !== 'undefined' ? window.innerWidth >= 1040 : true,
+  );
   const [snapshot, setSnapshot] = createSignal<PlaybackSnapshot>(EMPTY_SNAPSHOT);
   const [settings, setSettings] = createSignal<AppSettings>(DEFAULT_SETTINGS);
   const [devices, setDevices] = createSignal<AudioDeviceInfo[]>([]);
@@ -118,6 +140,8 @@ export default function App() {
   const [searchResults, setSearchResults] = createSignal<TrackRow[]>([]);
   const [signalModalOpen, setSignalModalOpen] = createSignal(false);
   const [errorBanner, setErrorBanner] = createSignal<UiError | null>(null);
+
+  let contentPaneRef: HTMLElement | undefined;
 
   const reportError = (err: unknown) => {
     setErrorBanner(parseUiError(err));
@@ -269,7 +293,7 @@ export default function App() {
     await handleSaveSettings(next);
   };
 
-  const switchToDeviceAndPlay = async (deviceId: string) => {
+  const switchToDeviceAndPlay = async (deviceId: string | null) => {
     setErrorBanner(null);
     try {
       setSettings(await api.setAudioDevice(deviceId));
@@ -288,11 +312,19 @@ export default function App() {
     }
   };
 
+  const resetContentScroll = () => {
+    if (contentPaneRef) contentPaneRef.scrollTop = 0;
+    queueMicrotask(() => {
+      if (contentPaneRef) contentPaneRef.scrollTop = 0;
+    });
+  };
+
   const openAlbum = async (album: AlbumSummary) => {
     try {
       setSelectedAlbum(album);
       setAlbumTracks(await api.listAlbumTracks(album.id));
       setTab('album-detail');
+      resetContentScroll();
     } catch (e) {
       reportError(e);
     }
@@ -308,6 +340,7 @@ export default function App() {
       setArtistAlbums(albs);
       setArtistTracks(trs);
       setTab('artist-detail');
+      resetContentScroll();
     } catch (e) {
       reportError(e);
     }
@@ -317,6 +350,7 @@ export default function App() {
     setSearchQuery('');
     setSearchResults([]);
     setTab(next);
+    resetContentScroll();
     try {
       if (next === 'tracks' && allTracks().length === 0) {
         setAllTracks(await api.listAllTracks(500, 0));
@@ -351,68 +385,121 @@ export default function App() {
 
   return (
     <div class="app-shell">
+      <header class="top-bar">
+        <div class="top-brand">
+          <span class="brand-mark">
+            <BrandMarkIcon size={20} />
+          </span>
+          <span class="brand-name">bitperfect</span>
+        </div>
+
+        <div class="search-wrap">
+          <span class="search-icon">
+            <SearchIcon size={14} />
+          </span>
+          <input
+            id="library-search"
+            name="library-search"
+            type="search"
+            class="search-input"
+            placeholder="Search"
+            value={searchQuery()}
+            onInput={(e) => handleSearchInput(e.currentTarget.value)}
+          />
+        </div>
+
+        <div class="top-actions">
+          <Show when={libSnapshot().scan_progress.in_progress}>
+            <div class="scan-pill mono">
+              Scanning {libSnapshot().scan_progress.files_scanned}/
+              {libSnapshot().scan_progress.files_discovered}
+            </div>
+          </Show>
+          <button
+            class={`circle-btn ${tab() === 'settings' ? 'active' : ''}`}
+            title="Settings"
+            onClick={() => void switchTab('settings')}
+          >
+            <SettingsGearIcon size={16} />
+          </button>
+        </div>
+      </header>
+
       <div class="main-body">
         <aside class="sidebar">
-          <div class="brand">
-            <span class="brand-mark">◆</span>
-            <div>
-              <div class="brand-name">bitperfect</div>
-              <div class="brand-sub mono">WASAPI EXCLUSIVE</div>
-            </div>
-          </div>
-
-          <nav class="nav-group">
+          <nav class="nav-group" aria-label="Library">
             <div class="nav-heading">Library</div>
             <button
               class={`nav-item ${tab() === 'albums' || tab() === 'album-detail' ? 'active' : ''}`}
               onClick={() => void switchTab('albums')}
             >
-              Albums
+              <span class="nav-item-label">
+                <AlbumsNavIcon />
+                Albums
+              </span>
               <span class="nav-badge mono">{libSnapshot().total_albums}</span>
             </button>
             <button
               class={`nav-item ${tab() === 'artists' || tab() === 'artist-detail' ? 'active' : ''}`}
               onClick={() => void switchTab('artists')}
             >
-              Artists
+              <span class="nav-item-label">
+                <ArtistsNavIcon />
+                Artists
+              </span>
               <span class="nav-badge mono">{libSnapshot().total_artists}</span>
             </button>
             <button
               class={`nav-item ${tab() === 'tracks' ? 'active' : ''}`}
               onClick={() => void switchTab('tracks')}
             >
-              All Tracks
+              <span class="nav-item-label">
+                <TracksNavIcon />
+                Tracks
+              </span>
               <span class="nav-badge mono">{libSnapshot().total_tracks}</span>
             </button>
             <button
               class={`nav-item ${tab() === 'folders' ? 'active' : ''}`}
               onClick={() => void switchTab('folders')}
             >
-              Folders
+              <span class="nav-item-label">
+                <FolderIcon size={14} />
+                Folders
+              </span>
             </button>
             <button
               class={`nav-item ${tab() === 'playlists' ? 'active' : ''}`}
               onClick={() => void switchTab('playlists')}
             >
-              Playlists
+              <span class="nav-item-label">
+                <PlaylistNavIcon />
+                Playlists
+              </span>
               <span class="nav-badge mono">{playlists().length}</span>
             </button>
           </nav>
 
-          <nav class="nav-group">
+          <nav class="nav-group" aria-label="Session">
             <div class="nav-heading">Session</div>
             <button
               class={`nav-item ${tab() === 'queue' ? 'active' : ''}`}
               onClick={() => void switchTab('queue')}
             >
-              Queue
+              <span class="nav-item-label">
+                <QueueIcon size={14} />
+                Queue
+              </span>
               <span class="nav-badge mono">{queue().items.length}</span>
             </button>
             <button
               class={`nav-item ${tab() === 'settings' ? 'active' : ''}`}
               onClick={() => void switchTab('settings')}
             >
-              Audio &amp; Settings
+              <span class="nav-item-label">
+                <SlidersNavIcon />
+                Settings
+              </span>
               <Show when={scanErrors().length > 0}>
                 <span class="nav-badge warn mono">{scanErrors().length}</span>
               </Show>
@@ -422,53 +509,29 @@ export default function App() {
           <div class="sidebar-footer">
             <button
               class="btn btn-secondary btn-full"
+              title="Open FLAC, WAV, AIFF, ALAC, DSF, DFF, or CUE files"
               onClick={() => void api.pickAndPlayFiles().then((q) => q && setQueue(q)).catch(reportError)}
             >
-              Open Files / CUE…
+              <FileAudioIcon size={13} />
+              Open files
             </button>
             <button
               class="btn btn-ghost btn-full"
               onClick={() => void api.pickAndAddMusicFolder().then(() => refreshLibraryData()).catch(reportError)}
             >
-              + Add Music Folder
+              <PlusIcon size={13} />
+              Add folder
             </button>
           </div>
         </aside>
 
-        <div class="workspace-col">
-          <header class="top-bar">
-            <div class="search-wrap">
-              <input
-                type="search"
-                class="search-input"
-                placeholder="Search tracks, artists, albums, filenames (FTS5)…"
-                value={searchQuery()}
-                onInput={(e) => handleSearchInput(e.currentTarget.value)}
-              />
-            </div>
-
-            <div class="top-actions">
-              <Show when={libSnapshot().scan_progress.in_progress}>
-                <div class="scan-pill mono">
-                  Scanning {libSnapshot().scan_progress.files_scanned}/
-                  {libSnapshot().scan_progress.files_discovered}
-                </div>
-              </Show>
-              <button
-                class="btn btn-ghost"
-                onClick={() => void api.enterPureAudioTray()}
-                title="Destroy WebView2 UI to save RAM while WASAPI + SMTC continue playing"
-              >
-                Pure Audio Tray
-              </button>
-            </div>
-          </header>
-
+        <main class="content-pane" ref={contentPaneRef}>
           <Show when={displayedError()}>
             {(err) => (
               <div class="toast-error">
-                <div>
-                  <strong class="mono">[{err().code}]</strong> {err().message}
+                <div class="toast-body">
+                  <span class="toast-code mono">{err().code}</span>
+                  {err().message}
                   <Show when={err().hint}>
                     {(h) => <div class="toast-hint">{h()}</div>}
                   </Show>
@@ -483,7 +546,7 @@ export default function App() {
                         class="btn btn-primary"
                         onClick={() => void enableSharedFallbackAndPlay()}
                       >
-                        Play via Windows Shared Mode (Non-Bit-Perfect)
+                        Play in shared mode
                       </button>
                       <Show when={alternateExclusiveDevice()}>
                         {(alt) => (
@@ -491,273 +554,308 @@ export default function App() {
                             class="btn btn-secondary"
                             onClick={() => void switchToDeviceAndPlay(alt().id)}
                           >
-                            Switch to {alt().name} (Exclusive)
+                            Switch to {alt().name}
                           </button>
                         )}
                       </Show>
                     </div>
                   </Show>
                 </div>
-                <button class="icon-btn" onClick={() => setErrorBanner(null)}>
-                  ✕
+                <button class="icon-btn" title="Dismiss" onClick={() => setErrorBanner(null)}>
+                  <CloseIcon size={13} />
                 </button>
               </div>
             )}
           </Show>
 
-          <main class="content-pane">
-            <Show
-              when={!searchQuery().trim()}
-              fallback={
-                <div>
-                  <div class="view-header">
-                    <h2>Search Results ({searchResults().length})</h2>
+          <Show
+            when={!searchQuery().trim()}
+            fallback={
+              <div>
+                <div class="view-header">
+                  <h2>
+                    Search results{' '}
+                    <span class="heading-count mono">{searchResults().length}</span>
+                  </h2>
+                </div>
+                <TracksTable
+                  tracks={searchResults()}
+                  playlists={playlists()}
+                  activeDbTrackId={activeDbTrackId()}
+                  onPlayIndex={(trs, i) => void playTracksSlice(trs, i)}
+                  onAddToPlaylist={(plId, tid) => void handleAddToPlaylist(plId, tid)}
+                />
+              </div>
+            }
+          >
+            <Show when={tab() === 'albums'}>
+              <AlbumsGrid albums={albums()} onSelectAlbum={(al) => void openAlbum(al)} />
+            </Show>
+
+            <Show when={tab() === 'album-detail' && selectedAlbum()}>
+              {(album) => (
+                <div class="detail-view">
+                  <div class="detail-hero">
+                    <button class="btn btn-ghost detail-back" onClick={() => void switchTab('albums')}>
+                      <ArrowLeftIcon size={13} />
+                      Albums
+                    </button>
+                    <div class="detail-meta-row">
+                      <div class="detail-art">
+                        <Show
+                          when={artUrl(album().cover_hash)}
+                          fallback={
+                            <div class="album-art-fallback">
+                              <DiscIcon size={36} />
+                            </div>
+                          }
+                        >
+                          {(src) => <img src={src()} alt={album().title} />}
+                        </Show>
+                      </div>
+                      <div class="detail-info">
+                        <h2>{album().title}</h2>
+                        <p class="detail-sub">
+                          {[
+                            album().album_artist ?? 'Unknown artist',
+                            album().release_year ? String(album().release_year) : null,
+                            `${albumTracks().length} ${albumTracks().length === 1 ? 'track' : 'tracks'}`,
+                          ]
+                            .filter(Boolean)
+                            .join(', ')}
+                        </p>
+                        <button
+                          class="btn btn-primary"
+                          disabled={albumTracks().length === 0}
+                          onClick={() => void playTracksSlice(albumTracks(), 0)}
+                        >
+                          <PlayIcon size={11} />
+                          Play album
+                        </button>
+                      </div>
+                    </div>
                   </div>
                   <TracksTable
-                    tracks={searchResults()}
+                    tracks={albumTracks()}
                     playlists={playlists()}
                     activeDbTrackId={activeDbTrackId()}
                     onPlayIndex={(trs, i) => void playTracksSlice(trs, i)}
                     onAddToPlaylist={(plId, tid) => void handleAddToPlaylist(plId, tid)}
                   />
                 </div>
-              }
-            >
-              <Show when={tab() === 'albums'}>
-                <AlbumsGrid albums={albums()} onSelectAlbum={(al) => void openAlbum(al)} />
-              </Show>
-
-              <Show when={tab() === 'album-detail' && selectedAlbum()}>
-                {(album) => (
-                  <div class="detail-view">
-                    <div class="detail-hero">
-                      <button class="btn btn-ghost" onClick={() => setTab('albums')}>
-                        ← Albums
-                      </button>
-                      <div class="detail-meta-row">
-                        <div class="detail-art">
-                          <Show
-                            when={artUrl(album().cover_hash)}
-                            fallback={<div class="album-art-fallback">◉</div>}
-                          >
-                            {(src) => <img src={src()} alt={album().title} />}
-                          </Show>
-                        </div>
-                        <div>
-                          <h2>{album().title}</h2>
-                          <p class="detail-sub">
-                            {album().album_artist ?? 'Unknown Artist'}
-                            <Show when={album().release_year}>{(y) => ` • ${y()}`}</Show> •{' '}
-                            {albumTracks().length} tracks
-                          </p>
-                          <button
-                            class="btn btn-primary"
-                            disabled={albumTracks().length === 0}
-                            onClick={() => void playTracksSlice(albumTracks(), 0)}
-                          >
-                            ▶ Play Album Bit-Perfectly
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                    <TracksTable
-                      tracks={albumTracks()}
-                      playlists={playlists()}
-                      activeDbTrackId={activeDbTrackId()}
-                      onPlayIndex={(trs, i) => void playTracksSlice(trs, i)}
-                      onAddToPlaylist={(plId, tid) => void handleAddToPlaylist(plId, tid)}
-                    />
-                  </div>
-                )}
-              </Show>
-
-              <Show when={tab() === 'artists'}>
-                <ArtistsView artists={artists()} onSelectArtist={(a) => void openArtist(a)} />
-              </Show>
-
-              <Show when={tab() === 'artist-detail' && selectedArtist()}>
-                {(artist) => (
-                  <div class="detail-view">
-                    <div class="view-header">
-                      <div>
-                        <button class="btn btn-ghost" onClick={() => setTab('artists')}>
-                          ← Artists
-                        </button>
-                        <h2>{artist().name}</h2>
-                      </div>
-                      <button
-                        class="btn btn-primary"
-                        disabled={artistTracks().length === 0}
-                        onClick={() => void playTracksSlice(artistTracks(), 0)}
-                      >
-                        ▶ Play All
-                      </button>
-                    </div>
-                    <Show when={artistAlbums().length > 0}>
-                      <AlbumsGrid albums={artistAlbums()} onSelectAlbum={(al) => void openAlbum(al)} />
-                    </Show>
-                    <TracksTable
-                      tracks={artistTracks()}
-                      playlists={playlists()}
-                      activeDbTrackId={activeDbTrackId()}
-                      onPlayIndex={(trs, i) => void playTracksSlice(trs, i)}
-                      onAddToPlaylist={(plId, tid) => void handleAddToPlaylist(plId, tid)}
-                    />
-                  </div>
-                )}
-              </Show>
-
-              <Show when={tab() === 'tracks'}>
-                <TracksTable
-                  tracks={allTracks()}
-                  playlists={playlists()}
-                  activeDbTrackId={activeDbTrackId()}
-                  onPlayIndex={(trs, i) => void playTracksSlice(trs, i)}
-                  onAddToPlaylist={(plId, tid) => void handleAddToPlaylist(plId, tid)}
-                />
-              </Show>
-
-              <Show when={tab() === 'folders'}>
-                <FoldersView
-                  listing={folderListing()}
-                  playlists={playlists()}
-                  activeDbTrackId={activeDbTrackId()}
-                  onNavigate={(p) =>
-                    void api.listFolder(p).then((res) => setFolderListing(res)).catch(reportError)
-                  }
-                  onPlayFolderTracks={(trs, i) => void playTracksSlice(trs, i)}
-                  onAddToPlaylist={(plId, tid) => void handleAddToPlaylist(plId, tid)}
-                />
-              </Show>
-
-              <Show when={tab() === 'playlists'}>
-                <PlaylistsView
-                  playlists={playlists()}
-                  selectedPlaylist={selectedPlaylist()}
-                  items={playlistItems()}
-                  activeDbTrackId={activeDbTrackId()}
-                  onSelectPlaylist={(pl) => {
-                    setSelectedPlaylist(pl);
-                    void api.getPlaylistTracks(pl.id).then(setPlaylistItems).catch(reportError);
-                  }}
-                  onCreatePlaylist={(name) =>
-                    void api
-                      .createPlaylist(name)
-                      .then(async (pl) => {
-                        setSelectedPlaylist(pl);
-                        await refreshLibraryData();
-                      })
-                      .catch(reportError)
-                  }
-                  onDeletePlaylist={(id) =>
-                    void api
-                      .deletePlaylist(id)
-                      .then(async () => {
-                        if (selectedPlaylist()?.id === id) {
-                          setSelectedPlaylist(null);
-                          setPlaylistItems([]);
-                        }
-                        await refreshLibraryData();
-                      })
-                      .catch(reportError)
-                  }
-                  onPlayItems={(items, idx) =>
-                    void playTracksSlice(
-                      items.map((it) => it.track),
-                      idx,
-                    )
-                  }
-                  onRemoveItem={(plId, pos) =>
-                    void api
-                      .removePlaylistItem(plId, pos)
-                      .then(() => refreshLibraryData())
-                      .catch(reportError)
-                  }
-                  onMoveItem={(plId, fromIdx, toIdx) => {
-                    const current = [...playlistItems()];
-                    const [moved] = current.splice(fromIdx, 1);
-                    current.splice(toIdx, 0, moved);
-                    const orderedIds = current.map((e) => e.track.id);
-                    void api
-                      .reorderPlaylist(plId, orderedIds)
-                      .then(() => refreshLibraryData())
-                      .catch(reportError);
-                  }}
-                />
-              </Show>
-
-              <Show when={tab() === 'queue'}>
-                <QueueView
-                  queue={queue()}
-                  onPlayIndex={(idx) =>
-                    void api.playQueueIndex(idx).then(setQueue).catch(reportError)
-                  }
-                  onRemoveIndex={(idx) =>
-                    void api.removeQueueIndex(idx).then(setQueue).catch(reportError)
-                  }
-                  onClearQueue={() => void api.clearQueue().then(setQueue).catch(reportError)}
-                  onOpenFiles={() =>
-                    void api.pickAndPlayFiles().then((q) => q && setQueue(q)).catch(reportError)
-                  }
-                />
-              </Show>
-
-              <Show when={tab() === 'settings'}>
-                <SettingsView
-                  settings={settings()}
-                  devices={devices()}
-                  roots={libSnapshot().roots}
-                  scanErrors={scanErrors()}
-                  onRefreshDevices={() => void refreshDevices()}
-                  onSelectDevice={(id) =>
-                    void api.setAudioDevice(id).then(setSettings).catch(reportError)
-                  }
-                  onSaveSettings={(next) => void handleSaveSettings(next)}
-                  onAddFolder={() =>
-                    void api
-                      .pickAndAddMusicFolder()
-                      .then(() => refreshLibraryData())
-                      .catch(reportError)
-                  }
-                  onRemoveRoot={(id) =>
-                    void api.removeLibraryRoot(id).then(() => refreshLibraryData()).catch(reportError)
-                  }
-                  onRescan={(force) =>
-                    void api.triggerLibraryScan(force).catch(reportError)
-                  }
-                  onClearScanErrors={() =>
-                    void api.clearScanErrors().then(() => setScanErrors([])).catch(reportError)
-                  }
-                  onEnterPureAudio={() => void api.enterPureAudioTray()}
-                />
-              </Show>
+              )}
             </Show>
-          </main>
-        </div>
+
+            <Show when={tab() === 'artists'}>
+              <ArtistsView artists={artists()} onSelectArtist={(a) => void openArtist(a)} />
+            </Show>
+
+            <Show when={tab() === 'artist-detail' && selectedArtist()}>
+              {(artist) => (
+                <div class="detail-view">
+                  <div class="view-header">
+                    <div>
+                      <button class="btn btn-ghost detail-back" onClick={() => void switchTab('artists')}>
+                        <ArrowLeftIcon size={13} />
+                        Artists
+                      </button>
+                      <h2>{artist().name}</h2>
+                    </div>
+                    <button
+                      class="btn btn-primary"
+                      disabled={artistTracks().length === 0}
+                      onClick={() => void playTracksSlice(artistTracks(), 0)}
+                    >
+                      <PlayIcon size={11} />
+                      Play all
+                    </button>
+                  </div>
+                  <Show when={artistAlbums().length > 0}>
+                    <AlbumsGrid albums={artistAlbums()} onSelectAlbum={(al) => void openAlbum(al)} />
+                  </Show>
+                  <TracksTable
+                    tracks={artistTracks()}
+                    playlists={playlists()}
+                    activeDbTrackId={activeDbTrackId()}
+                    onPlayIndex={(trs, i) => void playTracksSlice(trs, i)}
+                    onAddToPlaylist={(plId, tid) => void handleAddToPlaylist(plId, tid)}
+                  />
+                </div>
+              )}
+            </Show>
+
+            <Show when={tab() === 'tracks'}>
+              <TracksTable
+                tracks={allTracks()}
+                playlists={playlists()}
+                activeDbTrackId={activeDbTrackId()}
+                onPlayIndex={(trs, i) => void playTracksSlice(trs, i)}
+                onAddToPlaylist={(plId, tid) => void handleAddToPlaylist(plId, tid)}
+              />
+            </Show>
+
+            <Show when={tab() === 'folders'}>
+              <FoldersView
+                listing={folderListing()}
+                playlists={playlists()}
+                activeDbTrackId={activeDbTrackId()}
+                onNavigate={(p) =>
+                  void api.listFolder(p).then((res) => setFolderListing(res)).catch(reportError)
+                }
+                onPlayFolderTracks={(trs, i) => void playTracksSlice(trs, i)}
+                onAddToPlaylist={(plId, tid) => void handleAddToPlaylist(plId, tid)}
+              />
+            </Show>
+
+            <Show when={tab() === 'playlists'}>
+              <PlaylistsView
+                playlists={playlists()}
+                selectedPlaylist={selectedPlaylist()}
+                items={playlistItems()}
+                activeDbTrackId={activeDbTrackId()}
+                onSelectPlaylist={(pl) => {
+                  setSelectedPlaylist(pl);
+                  void api.getPlaylistTracks(pl.id).then(setPlaylistItems).catch(reportError);
+                }}
+                onCreatePlaylist={(name) =>
+                  void api
+                    .createPlaylist(name)
+                    .then(async (pl) => {
+                      setSelectedPlaylist(pl);
+                      await refreshLibraryData();
+                    })
+                    .catch(reportError)
+                }
+                onDeletePlaylist={(id) =>
+                  void api
+                    .deletePlaylist(id)
+                    .then(async () => {
+                      if (selectedPlaylist()?.id === id) {
+                        setSelectedPlaylist(null);
+                        setPlaylistItems([]);
+                      }
+                      await refreshLibraryData();
+                    })
+                    .catch(reportError)
+                }
+                onPlayItems={(items, idx) =>
+                  void playTracksSlice(
+                    items.map((it) => it.track),
+                    idx,
+                  )
+                }
+                onRemoveItem={(plId, pos) =>
+                  void api
+                    .removePlaylistItem(plId, pos)
+                    .then(() => refreshLibraryData())
+                    .catch(reportError)
+                }
+                onMoveItem={(plId, fromIdx, toIdx) => {
+                  const current = [...playlistItems()];
+                  const [moved] = current.splice(fromIdx, 1);
+                  current.splice(toIdx, 0, moved);
+                  const orderedIds = current.map((e) => e.track.id);
+                  void api
+                    .reorderPlaylist(plId, orderedIds)
+                    .then(() => refreshLibraryData())
+                    .catch(reportError);
+                }}
+              />
+            </Show>
+
+            <Show when={tab() === 'queue'}>
+              <QueueView
+                queue={queue()}
+                onPlayIndex={(idx) =>
+                  void api.playQueueIndex(idx).then(setQueue).catch(reportError)
+                }
+                onRemoveIndex={(idx) =>
+                  void api.removeQueueIndex(idx).then(setQueue).catch(reportError)
+                }
+                onClearQueue={() => void api.clearQueue().then(setQueue).catch(reportError)}
+                onOpenFiles={() =>
+                  void api.pickAndPlayFiles().then((q) => q && setQueue(q)).catch(reportError)
+                }
+              />
+            </Show>
+
+            <Show when={tab() === 'settings'}>
+              <SettingsView
+                settings={settings()}
+                devices={devices()}
+                roots={libSnapshot().roots}
+                scanErrors={scanErrors()}
+                onRefreshDevices={() => void refreshDevices()}
+                onSelectDevice={(id) => void switchToDeviceAndPlay(id)}
+                onSaveSettings={(next) => void handleSaveSettings(next)}
+                onAddFolder={() =>
+                  void api
+                    .pickAndAddMusicFolder()
+                    .then(() => refreshLibraryData())
+                    .catch(reportError)
+                }
+                onRemoveRoot={(id) =>
+                  void api.removeLibraryRoot(id).then(() => refreshLibraryData()).catch(reportError)
+                }
+                onRescan={(force) =>
+                  void api.triggerLibraryScan(force).catch(reportError)
+                }
+                onClearScanErrors={() =>
+                  void api.clearScanErrors().then(() => setScanErrors([])).catch(reportError)
+                }
+              />
+            </Show>
+          </Show>
+        </main>
+
+        <Show when={queueDrawerOpen()}>
+          <QueueDrawer
+            queue={queue()}
+            isPlaying={snapshot().state === 'Playing'}
+            onPlayIndex={(idx) =>
+              void api.playQueueIndex(idx).then(setQueue).catch(reportError)
+            }
+            onRemoveIndex={(idx) =>
+              void api.removeQueueIndex(idx).then(setQueue).catch(reportError)
+            }
+            onClearQueue={() => void api.clearQueue().then(setQueue).catch(reportError)}
+            onOpenFiles={() =>
+              void api.pickAndPlayFiles().then((q) => q && setQueue(q)).catch(reportError)
+            }
+            onClose={() => setQueueDrawerOpen(false)}
+          />
+        </Show>
       </div>
 
       <TransportBar
         snapshot={snapshot()}
         activeItem={activeItem()}
+        devices={devices()}
+        selectedDeviceId={settings().selected_device_id}
         hwVolumeAllowed={settings().output_policy.allow_hardware_volume}
         hwVolumeDb={settings().hardware_volume_db}
+        queueDrawerOpen={queueDrawerOpen()}
         onTogglePlay={() => void api.togglePlayPause().catch(reportError)}
         onStop={() => void api.stopPlayback().catch(reportError)}
         onPrev={() => void api.prevTrack().catch(reportError)}
         onNext={() => void api.nextTrack().catch(reportError)}
         onSeek={(secs) => void api.seekSeconds(secs).catch(reportError)}
+        onSelectDevice={(id) => void switchToDeviceAndPlay(id)}
         onSetHwVolumeDb={(db) => {
           setSettings((prev) => ({ ...prev, hardware_volume_db: db }));
           void api.setHardwareVolumeDb(db).catch(reportError);
         }}
         onOpenSignalPath={() => setSignalModalOpen(true)}
-        onOpenQueue={() => void switchTab('queue')}
+        onToggleQueueDrawer={() => setQueueDrawerOpen((v) => !v)}
+        onEnterPureAudio={() => void api.enterPureAudioTray()}
       />
 
       <Show when={signalModalOpen() && snapshot().signal_path}>
         {(report) => (
           <SignalPathModal
             report={report()}
+            peakL={snapshot().peak_l}
+            peakR={snapshot().peak_r}
             xrunCount={snapshot().xrun_count}
             onClose={() => setSignalModalOpen(false)}
           />
@@ -766,4 +864,3 @@ export default function App() {
     </div>
   );
 }
-

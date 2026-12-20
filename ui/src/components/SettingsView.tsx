@@ -8,6 +8,7 @@ import type {
   ScanErrorRow,
 } from '../types';
 import { formatSampleRate } from '../utils/format';
+import { ChevronDownIcon, ChevronRightIcon, PlusIcon, RefreshIcon } from './Icons';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -21,7 +22,6 @@ interface SettingsViewProps {
   onRemoveRoot: (id: number) => void;
   onRescan: (force: boolean) => void;
   onClearScanErrors: () => void;
-  onEnterPureAudio: () => void;
 }
 
 export function SettingsView(props: SettingsViewProps) {
@@ -43,20 +43,18 @@ export function SettingsView(props: SettingsViewProps) {
   return (
     <div class="settings-view">
       <div class="view-header">
-        <h2>Audio &amp; Engine Settings</h2>
-        <button class="btn btn-secondary" onClick={() => props.onEnterPureAudio()}>
-          Enter Pure Audio Mode (Destroy UI)
-        </button>
+        <h2>Settings</h2>
       </div>
 
       <section class="settings-card">
         <div class="card-header">
           <div>
-            <h3>Audio Output Endpoint</h3>
-            <p class="card-desc">Select physical DAC, Bluetooth/HDMI endpoint (WASAPI), or ASIO driver.</p>
+            <h3>Output device</h3>
+            <p class="card-desc">Choose a WASAPI endpoint or an ASIO driver.</p>
           </div>
           <button class="btn btn-secondary" onClick={() => props.onRefreshDevices()}>
-            Refresh Devices
+            <RefreshIcon size={12} />
+            Refresh
           </button>
         </div>
 
@@ -65,8 +63,8 @@ export function SettingsView(props: SettingsViewProps) {
             class={`device-row ${props.settings.selected_device_id === null ? 'selected' : ''}`}
             onClick={() => props.onSelectDevice(null)}
           >
-            <div class="device-name">Windows Default Render Endpoint</div>
-            <div class="device-caps">Follows active Windows default playback device</div>
+            <div class="device-name">Windows default device</div>
+            <div class="device-caps">Follows the active default playback device in Windows.</div>
           </button>
 
           <For each={props.devices}>
@@ -82,20 +80,23 @@ export function SettingsView(props: SettingsViewProps) {
                       <span class="badge">DEFAULT</span>
                     </Show>
                     <Show when={dev.id.startsWith('asio:')}>
-                      <span class="badge badge-cyan">ASIO</span>
+                      <span class="badge badge-outline">ASIO</span>
                     </Show>
-                    <Show when={dev.supports_exclusive} fallback={<span class="badge badge-amber">SHARED ONLY</span>}>
-                      <span class="badge badge-green">EXCLUSIVE</span>
+                    <Show
+                      when={dev.supports_exclusive}
+                      fallback={<span class="badge badge-dashed">SHARED ONLY</span>}
+                    >
+                      <span class="badge badge-solid">EXCLUSIVE</span>
                     </Show>
                     <Show when={dev.supports_hardware_volume}>
-                      <span class="badge badge-cyan">HW-VOL</span>
+                      <span class="badge badge-outline">HW-VOL</span>
                     </Show>
                   </div>
                 </div>
                 <div class="device-caps mono">
-                  {dev.max_channels} ch •{' '}
+                  {dev.max_channels} ch /{' '}
                   {dev.supported_sample_rates.map((r) => formatSampleRate(r)).join(', ') || 'Probed at open'}{' '}
-                  • [{dev.supported_formats.join(', ')}]
+                  / {dev.supported_formats.join(', ')}
                 </div>
               </button>
             )}
@@ -105,11 +106,13 @@ export function SettingsView(props: SettingsViewProps) {
 
       <div class="settings-grid">
         <section class="settings-card">
-          <h3>Output Driver &amp; Integrity</h3>
+          <h3>Output mode</h3>
 
           <label class="field">
-            <span>Output Mode</span>
+            <span>Driver policy</span>
             <select
+              id="output-driver-policy"
+              name="output-driver-policy"
               value={
                 props.settings.output_policy.mode === 'SharedFallback'
                   ? 'SharedAlways'
@@ -133,13 +136,13 @@ export function SettingsView(props: SettingsViewProps) {
               }}
             >
               <option value="ExclusiveAutoShared">
-                WASAPI Exclusive / ASIO Preferred (Auto Fallback for All Outputs)
+                Exclusive or ASIO preferred, auto fallback
               </option>
               <option value="ExclusiveOnly">
-                WASAPI Exclusive / ASIO Only (Strict Bit-Perfect — Error on Unsupported)
+                Exclusive or ASIO only, strict bit-perfect
               </option>
-              <option value="ExclusivePoll">WASAPI Exclusive — Timer Polling Fallback</option>
-              <option value="SharedAlways">WASAPI Shared — Windows Mixer (Non-Bit-Perfect)</option>
+              <option value="ExclusivePoll">Exclusive timer polling</option>
+              <option value="SharedAlways">Windows shared mixer, non-bit-perfect</option>
             </select>
           </label>
 
@@ -155,28 +158,30 @@ export function SettingsView(props: SettingsViewProps) {
               )
             }
           >
-            <div class="warning-banner">
-              The selected endpoint does not support WASAPI Exclusive Mode (common on Bluetooth speakers/headsets). Enable Auto Shared Fallback to play through the Windows mixer when Exclusive is unavailable.
-              <div style={{ 'margin-top': '8px' }}>
+            <div class="note-banner">
+              This device does not support WASAPI Exclusive mode. Enable auto fallback to play through the Windows mixer.
+              <div class="note-banner-action">
                 <button
                   class="btn btn-primary"
                   onClick={() => patchPolicy({ mode: 'ExclusiveEvent', allow_shared_fallback: true })}
                 >
-                  Enable Auto Shared Fallback
+                  Enable auto fallback
                 </button>
               </div>
             </div>
           </Show>
 
           <Show when={props.settings.output_policy.allow_shared_fallback}>
-            <div class="warning-banner">
-              Auto fallback is enabled: Exclusive / ASIO bit-perfect mode is tried first, and endpoints or formats requiring mixer/channel/rate adaptation play automatically with an amber <strong>Non-Bit-Perfect</strong> badge.
+            <div class="note-banner">
+              Exclusive or ASIO mode is tried first. Devices or formats that need resampling, channel mapping, or the Windows mixer play with a Non-bit-perfect status.
             </div>
           </Show>
 
           <label class="field">
-            <span>Hardware Buffer Latency Tier</span>
+            <span>Buffer latency</span>
             <select
+              id="buffer-latency-tier"
+              name="buffer-latency-tier"
               value={props.settings.latency_tier}
               onChange={(e) =>
                 props.onSaveSettings({
@@ -185,38 +190,41 @@ export function SettingsView(props: SettingsViewProps) {
                 })
               }
             >
-              <option value="Low">Low (Minimum Device Period)</option>
-              <option value="Balanced">Balanced (Default Device Period)</option>
-              <option value="Safe">Safe (2x Default — High Sample Rate Resilience)</option>
+              <option value="Low">Low (minimum device period)</option>
+              <option value="Balanced">Balanced (default device period)</option>
+              <option value="Safe">Safe (2x default)</option>
             </select>
           </label>
 
           <label class="checkbox-field">
             <input
+              id="allow-hw-volume"
+              name="allow-hw-volume"
               type="checkbox"
               checked={props.settings.output_policy.allow_hardware_volume}
               onChange={(e) => patchPolicy({ allow_hardware_volume: e.currentTarget.checked })}
             />
-            <span>
-              Allow DAC Hardware Endpoint Volume (automatically locked to Unity during DSD / DoP)
-            </span>
+            <span>Allow hardware endpoint volume. Locked to 0.0 dB during DSD and DoP playback.</span>
           </label>
         </section>
 
         <section class="settings-card">
-          <h3>Engine Buffers &amp; Power</h3>
+          <h3>Buffers and power</h3>
 
           <label class="field">
-            <span>
-              DAC Clock-Lock Digital Silence:{' '}
-              <strong class="mono">{props.settings.clock_lock_silence_ms} ms</strong>
+            <span class="field-label-row">
+              <span>Clock-lock silence</span>
+              <span class="field-value mono">{props.settings.clock_lock_silence_ms} ms</span>
             </span>
             <input
+              id="clock-lock-silence"
+              name="clock-lock-silence"
               type="range"
               min={0}
               max={500}
               step={25}
               value={props.settings.clock_lock_silence_ms}
+              style={{ '--pct': `${(props.settings.clock_lock_silence_ms / 500) * 100}%` }}
               onInput={(e) =>
                 props.onSaveSettings({
                   ...props.settings,
@@ -225,13 +233,15 @@ export function SettingsView(props: SettingsViewProps) {
               }
             />
             <span class="hint">
-              Prevents clipped first transients while external USB DACs lock onto new sample rates.
+              Adds leading silence so external DACs can lock onto a new sample rate before audio starts.
             </span>
           </label>
 
           <label class="field">
-            <span>Compressed RAM Preload Cap</span>
+            <span>RAM preload limit</span>
             <select
+              id="ram-preload-limit"
+              name="ram-preload-limit"
               value={String(props.settings.ram_preload_cap_bytes)}
               onChange={(e) =>
                 props.onSaveSettings({
@@ -242,14 +252,16 @@ export function SettingsView(props: SettingsViewProps) {
             >
               <option value={String(64 * 1024 * 1024)}>64 MiB</option>
               <option value={String(256 * 1024 * 1024)}>256 MiB</option>
-              <option value={String(512 * 1024 * 1024)}>512 MiB (Default)</option>
+              <option value={String(512 * 1024 * 1024)}>512 MiB (default)</option>
               <option value={String(1024 * 1024 * 1024)}>1 GiB</option>
             </select>
           </label>
 
           <label class="field">
-            <span>Pause DAC Auto-Release Delay</span>
+            <span>Release device after pause</span>
             <select
+              id="pause-release-delay"
+              name="pause-release-delay"
               value={
                 props.settings.pause_release_delay_ms === null
                   ? 'never'
@@ -264,24 +276,24 @@ export function SettingsView(props: SettingsViewProps) {
               }}
             >
               <option value="5000">5 seconds</option>
-              <option value="10000">10 seconds (Default)</option>
+              <option value="10000">10 seconds (default)</option>
               <option value="30000">30 seconds</option>
               <option value="60000">60 seconds</option>
-              <option value="never">Never (Hold Exclusive Lock)</option>
+              <option value="never">Never</option>
             </select>
           </label>
 
           <label class="checkbox-field">
             <input
+              id="pure-audio-mode"
+              name="pure-audio-mode"
               type="checkbox"
               checked={props.settings.pure_audio_mode}
               onChange={(e) =>
                 props.onSaveSettings({ ...props.settings, pure_audio_mode: e.currentTarget.checked })
               }
             />
-            <span>
-              Pure Audio Mode: closing window destroys WebView2 GPU/DOM memory while SMTC &amp; audio keep running
-            </span>
+            <span>Hide to tray on close. Frees WebView2 memory while audio and media controls keep running.</span>
           </label>
         </section>
       </div>
@@ -289,25 +301,34 @@ export function SettingsView(props: SettingsViewProps) {
       <section class="settings-card">
         <div class="card-header">
           <div>
-            <h3>Music Library Folders</h3>
-            <p class="card-desc">Watched recursively for incremental updates and embedded CUE sheets.</p>
+            <h3>Library folders</h3>
+            <p class="card-desc">Watched recursively for audio files and CUE sheets.</p>
           </div>
           <div class="btn-group">
             <button class="btn btn-primary" onClick={() => props.onAddFolder()}>
-              + Add Music Folder
+              <PlusIcon size={12} />
+              Add folder
             </button>
-            <button class="btn btn-secondary" onClick={() => props.onRescan(false)}>
-              Incremental Scan
+            <button
+              class="btn btn-secondary"
+              disabled={props.roots.length === 0}
+              onClick={() => props.onRescan(false)}
+            >
+              Scan
             </button>
-            <button class="btn btn-secondary" onClick={() => props.onRescan(true)}>
-              Full Rescan
+            <button
+              class="btn btn-secondary"
+              disabled={props.roots.length === 0}
+              onClick={() => props.onRescan(true)}
+            >
+              Full rescan
             </button>
           </div>
         </div>
 
         <Show
           when={props.roots.length > 0}
-          fallback={<div class="empty-inline">No library folders configured yet.</div>}
+          fallback={<div class="empty-inline">No library folders added yet.</div>}
         >
           <div class="roots-list">
             <For each={props.roots}>
@@ -330,10 +351,13 @@ export function SettingsView(props: SettingsViewProps) {
           <div class="scan-errors-box">
             <div class="card-header">
               <button class="link-btn" onClick={() => setShowErrors(!showErrors())}>
-                {props.scanErrors.length} Scan Error(s) {showErrors() ? '▾' : '▸'}
+                <Show when={showErrors()} fallback={<ChevronRightIcon size={12} />}>
+                  <ChevronDownIcon size={12} />
+                </Show>
+                {props.scanErrors.length} {props.scanErrors.length === 1 ? 'scan error' : 'scan errors'}
               </button>
               <button class="link-btn" onClick={() => props.onClearScanErrors()}>
-                Clear Errors
+                Clear
               </button>
             </div>
             <Show when={showErrors()}>
@@ -354,4 +378,3 @@ export function SettingsView(props: SettingsViewProps) {
     </div>
   );
 }
-

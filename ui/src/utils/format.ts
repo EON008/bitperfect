@@ -25,7 +25,7 @@ export function formatDurationMs(ms: number): string {
 }
 
 export function formatSampleRate(hz: number): string {
-  if (!hz) return '—';
+  if (!hz) return '-';
   const khz = hz / 1000;
   return Number.isInteger(khz) ? `${khz} kHz` : `${khz.toFixed(1)} kHz`;
 }
@@ -35,11 +35,11 @@ export function formatChannelLabel(ch: number): string {
     case 1:
       return 'Mono';
     case 2:
-      return '2.0 Stereo';
+      return 'Stereo';
     case 6:
-      return '5.1 Surround';
+      return '5.1 surround';
     case 8:
-      return '7.1 Surround';
+      return '7.1 surround';
     default:
       return `${ch} ch`;
   }
@@ -48,31 +48,31 @@ export function formatChannelLabel(ch: number): string {
 export function formatOutputBackend(backend: OutputBackendInfo): string {
   switch (backend) {
     case 'WasapiExclusiveEvent':
-      return 'WASAPI Exclusive (Event)';
+      return 'WASAPI exclusive, event';
     case 'WasapiExclusivePoll':
-      return 'WASAPI Exclusive (Poll)';
+      return 'WASAPI exclusive, poll';
     case 'WasapiShared':
-      return 'WASAPI Shared (OS Mixer)';
+      return 'WASAPI shared mixer';
     case 'AsioNative':
-      return 'ASIO Native';
+      return 'ASIO native';
     case 'MockCapture':
-      return 'Diagnostic Capture';
+      return 'Diagnostic capture';
   }
 }
 
 export function formatAdaptation(adapt: FormatAdaptation): string {
-  if (adapt === 'Direct') return 'Direct Native Bit-Exact';
-  if (adapt === 'DoP24') return 'DoP v1.1 (0x05/0xFA Encapsulation)';
-  if (adapt === 'LossyToPcm') return 'Lossy Codec Decode to PCM';
+  if (adapt === 'Direct') return 'Direct native samples';
+  if (adapt === 'DoP24') return 'DoP v1.1 (0x05/0xFA framing)';
+  if (adapt === 'LossyToPcm') return 'Lossy decode to PCM';
   if ('ZeroPadded' in adapt) {
-    return `MSB-Aligned Zero-Pad (${adapt.ZeroPadded.from_bits}-bit -> ${adapt.ZeroPadded.to_container_bits}-bit container)`;
+    return `MSB-aligned zero-pad (${adapt.ZeroPadded.from_bits}-bit to ${adapt.ZeroPadded.to_container_bits}-bit)`;
   }
   return 'Unknown';
 }
 
 export function formatVolumeMode(vm: VolumeMode): string {
-  if (vm === 'LockedUnity') return 'Unity 0.0 dB (DSP Volume Bypassed)';
-  return `Hardware Endpoint (${vm.HardwareEndpointDb.toFixed(1)} dB)`;
+  if (vm === 'LockedUnity') return 'Unity 0.0 dB, software volume bypassed';
+  return `Hardware endpoint (${vm.HardwareEndpointDb.toFixed(1)} dB)`;
 }
 
 export function verdictTone(verdict: SignalVerdict | undefined): 'bitperfect' | 'zero-pad' | 'warn' | 'idle' {
@@ -84,9 +84,9 @@ export function verdictTone(verdict: SignalVerdict | undefined): 'bitperfect' | 
 
 export function verdictTitle(verdict: SignalVerdict | undefined): string {
   if (!verdict) return 'Idle';
-  if (verdict === 'BitPerfect') return 'Bit-Perfect';
-  if (verdict === 'LosslessZeroPadded') return 'Bit-Identical (Zero-Padded)';
-  return 'Non-Bit-Perfect';
+  if (verdict === 'BitPerfect') return 'Bit-perfect';
+  if (verdict === 'LosslessZeroPadded') return 'Zero-padded';
+  return 'Non-bit-perfect';
 }
 
 export function verdictReasons(report: SignalPathReport | null | undefined): string[] {
@@ -102,17 +102,17 @@ export function playbackStateLabel(state: PlaybackState): string {
     case 'Stopped':
       return 'Stopped';
     case 'Loading':
-      return 'Loading…';
+      return 'Loading';
     case 'Playing':
       return 'Playing';
     case 'PausedLocked':
-      return 'Paused (DAC Locked)';
+      return 'Paused, locked';
     case 'PausedReleased':
-      return 'Paused (DAC Released)';
+      return 'Paused, released';
     case 'Reconfiguring':
-      return 'Clock Switch…';
+      return 'Switching clock';
     case 'DeviceLost':
-      return 'Device Lost';
+      return 'Device lost';
     case 'Error':
       return 'Error';
   }
@@ -129,8 +129,7 @@ export function parseUiError(err: unknown): UiError {
   }
   return {
     code: 'ERROR',
-    message: typeof err === 'string' ? err : 'Unexpected error occurred',
+    message: typeof err === 'string' ? err : 'Unexpected error',
     hint: null,
   };
 }
-

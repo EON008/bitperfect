@@ -10,6 +10,16 @@ import type {
   TrackRow,
 } from '../types';
 import { formatDurationMs, formatSampleRate } from '../utils/format';
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  CloseIcon,
+  DiscIcon,
+  FileAudioIcon,
+  FolderIcon,
+  PlayIcon,
+  QueueIcon,
+} from './Icons';
 
 export function AlbumsGrid(props: {
   albums: AlbumSummary[];
@@ -20,8 +30,13 @@ export function AlbumsGrid(props: {
       when={props.albums.length > 0}
       fallback={
         <div class="empty-state">
-          <div class="empty-title">Your library is empty</div>
-          <p>Add a music folder in Settings or drag &amp; drop FLAC / WAV / AIFF / ALAC / DSF / DFF / CUE files directly onto bitperfect.</p>
+          <div class="empty-icon">
+            <DiscIcon size={32} />
+          </div>
+          <div class="empty-title">Library is empty</div>
+          <p>
+            Add a music folder in Settings or drop FLAC, WAV, AIFF, ALAC, DSF, DFF, or CUE files onto the window.
+          </p>
         </div>
       }
     >
@@ -30,11 +45,15 @@ export function AlbumsGrid(props: {
           {(album) => {
             const art = artUrl(album.cover_hash);
             return (
-              <div class="album-card" onClick={() => props.onSelectAlbum(album)}>
+              <button class="album-card" onClick={() => props.onSelectAlbum(album)}>
                 <div class="album-art">
                   <Show
                     when={art}
-                    fallback={<div class="album-art-fallback">◉</div>}
+                    fallback={
+                      <div class="album-art-fallback">
+                        <DiscIcon size={34} />
+                      </div>
+                    }
                   >
                     {(src) => <img src={src()} loading="lazy" alt={album.title} />}
                   </Show>
@@ -43,12 +62,11 @@ export function AlbumsGrid(props: {
                   {album.title}
                 </div>
                 <div class="album-sub">
-                  {album.album_artist ?? 'Unknown Artist'}
-                  <Show when={album.release_year}>
-                    {(y) => ` • ${y()}`}
-                  </Show>
+                  {[album.album_artist ?? 'Unknown artist', album.release_year ? String(album.release_year) : null]
+                    .filter(Boolean)
+                    .join(', ')}
                 </div>
-              </div>
+              </button>
             );
           }}
         </For>
@@ -93,7 +111,12 @@ export function TracksTable(props: {
                     title="Play from here"
                     onClick={() => props.onPlayIndex(props.tracks, idx())}
                   >
-                    {props.activeDbTrackId === track.id ? '▶' : track.track_number ?? idx() + 1}
+                    <Show
+                      when={props.activeDbTrackId === track.id}
+                      fallback={track.track_number ?? idx() + 1}
+                    >
+                      <PlayIcon size={10} />
+                    </Show>
                   </button>
                 </td>
                 <td class="col-title">
@@ -102,8 +125,8 @@ export function TracksTable(props: {
                     <span class="cue-tag">CUE</span>
                   </Show>
                 </td>
-                <td>{track.artist_name ?? '—'}</td>
-                <td>{track.album_title ?? '—'}</td>
+                <td>{track.artist_name ?? '-'}</td>
+                <td>{track.album_title ?? '-'}</td>
                 <td class="mono col-format">
                   {track.codec} {formatSampleRate(track.sample_rate)}/{track.bit_depth}b
                 </td>
@@ -163,7 +186,8 @@ export function ArtistsView(props: {
             <button class="artist-row" onClick={() => props.onSelectArtist(artist)}>
               <span class="artist-name">{artist.name}</span>
               <span class="artist-counts mono">
-                {artist.album_count} albums • {artist.track_count} tracks
+                {artist.album_count} {artist.album_count === 1 ? 'album' : 'albums'}, {artist.track_count}{' '}
+                {artist.track_count === 1 ? 'track' : 'tracks'}
               </span>
             </button>
           )}
@@ -185,7 +209,7 @@ export function FoldersView(props: {
     <div class="folders-view">
       <div class="folder-nav">
         <button class="btn btn-secondary" onClick={() => props.onNavigate(null)}>
-          Library Roots
+          Library roots
         </button>
         <Show when={props.listing.current_path}>
           {(p) => <span class="mono current-folder">{p()}</span>}
@@ -197,7 +221,9 @@ export function FoldersView(props: {
           <For each={props.listing.folders}>
             {(folder) => (
               <button class="folder-card" onClick={() => props.onNavigate(folder.path)}>
-                <span class="folder-icon">📁</span>
+                <span class="folder-icon">
+                  <FolderIcon size={14} />
+                </span>
                 <span class="folder-name">{folder.name}</span>
                 <span class="folder-count mono">{folder.track_count}</span>
               </button>
@@ -246,8 +272,10 @@ export function PlaylistsView(props: {
       <div class="playlists-sidebar">
         <form class="new-pl-form" onSubmit={handleCreate}>
           <input
+            id="new-playlist-name"
+            name="new-playlist-name"
             type="text"
-            placeholder="New playlist…"
+            placeholder="New playlist"
             value={newName()}
             onInput={(e) => setNewName(e.currentTarget.value)}
           />
@@ -265,7 +293,9 @@ export function PlaylistsView(props: {
               >
                 <div>
                   <div class="pl-name">{pl.name}</div>
-                  <div class="pl-meta mono">{pl.track_count} tracks</div>
+                  <div class="pl-meta mono">
+                    {pl.track_count} {pl.track_count === 1 ? 'track' : 'tracks'}
+                  </div>
                 </div>
                 <button
                   class="icon-btn"
@@ -275,7 +305,7 @@ export function PlaylistsView(props: {
                     props.onDeletePlaylist(pl.id);
                   }}
                 >
-                  ✕
+                  <CloseIcon size={12} />
                 </button>
               </div>
             )}
@@ -286,7 +316,7 @@ export function PlaylistsView(props: {
       <div class="playlist-detail">
         <Show
           when={props.selectedPlaylist}
-          fallback={<div class="empty-inline">Select or create a playlist to view tracks.</div>}
+          fallback={<div class="empty-inline">Select or create a playlist.</div>}
         >
           {(pl) => (
             <>
@@ -297,14 +327,15 @@ export function PlaylistsView(props: {
                   disabled={props.items.length === 0}
                   onClick={() => props.onPlayItems(props.items, 0)}
                 >
-                  Play Playlist
+                  <PlayIcon size={11} />
+                  Play playlist
                 </button>
               </div>
               <Show
                 when={props.items.length > 0}
                 fallback={
                   <div class="empty-inline">
-                    Empty playlist. Use &ldquo;+PL&rdquo; on any track row to add music.
+                    Empty playlist. Use "+PL" on a track row to add songs.
                   </div>
                 }
               >
@@ -327,8 +358,8 @@ export function PlaylistsView(props: {
                           onDblClick={() => props.onPlayItems(props.items, idx())}
                         >
                           <td class="col-num mono">{idx() + 1}</td>
-                          <td>{entry.track.title}</td>
-                          <td>{entry.track.artist_name ?? '—'}</td>
+                          <td class="col-title">{entry.track.title}</td>
+                          <td>{entry.track.artist_name ?? '-'}</td>
                           <td class="mono col-format">
                             {entry.track.codec} {formatSampleRate(entry.track.sample_rate)}
                           </td>
@@ -336,23 +367,26 @@ export function PlaylistsView(props: {
                           <td class="col-actions">
                             <button
                               class="mini-btn"
+                              title="Move up"
                               disabled={idx() === 0}
                               onClick={() => props.onMoveItem(pl().id, idx(), idx() - 1)}
                             >
-                              ↑
+                              <ArrowUpIcon size={11} />
                             </button>
                             <button
                               class="mini-btn"
+                              title="Move down"
                               disabled={idx() === props.items.length - 1}
                               onClick={() => props.onMoveItem(pl().id, idx(), idx() + 1)}
                             >
-                              ↓
+                              <ArrowDownIcon size={11} />
                             </button>
                             <button
                               class="mini-btn"
+                              title="Remove"
                               onClick={() => props.onRemoveItem(pl().id, entry.position)}
                             >
-                              ✕
+                              <CloseIcon size={10} />
                             </button>
                           </td>
                         </tr>
@@ -379,17 +413,21 @@ export function QueueView(props: {
   return (
     <div class="queue-view">
       <div class="view-header">
-        <h2>Playback Queue ({props.queue.items.length})</h2>
+        <h2>
+          Queue{' '}
+          <span class="heading-count mono">{props.queue.items.length}</span>
+        </h2>
         <div class="btn-group">
           <button class="btn btn-primary" onClick={() => props.onOpenFiles()}>
-            Open Audio / CUE Files…
+            <FileAudioIcon size={13} />
+            Open files
           </button>
           <button
             class="btn btn-secondary"
             disabled={props.queue.items.length === 0}
             onClick={() => props.onClearQueue()}
           >
-            Clear Queue
+            Clear
           </button>
         </div>
       </div>
@@ -398,8 +436,11 @@ export function QueueView(props: {
         when={props.queue.items.length > 0}
         fallback={
           <div class="empty-state">
+            <div class="empty-icon">
+              <QueueIcon size={30} />
+            </div>
             <div class="empty-title">Queue is empty</div>
-            <p>Drag &amp; drop FLAC, WAV, AIFF, ALAC, DSF, DFF, or CUE files anywhere onto the window, or pick a track from your library.</p>
+            <p>Drop audio or CUE files onto the window, or start playback from your library.</p>
           </div>
         }
       >
@@ -422,19 +463,24 @@ export function QueueView(props: {
                   onDblClick={() => props.onPlayIndex(idx())}
                 >
                   <td class="col-num mono">
-                    <button class="row-play-btn" onClick={() => props.onPlayIndex(idx())}>
-                      {props.queue.current_index === idx() ? '▶' : idx() + 1}
+                    <button class="row-play-btn" title="Play track" onClick={() => props.onPlayIndex(idx())}>
+                      <Show
+                        when={props.queue.current_index === idx()}
+                        fallback={idx() + 1}
+                      >
+                        <PlayIcon size={10} />
+                      </Show>
                     </button>
                   </td>
-                  <td>{item.title}</td>
-                  <td>{item.artist ?? '—'}</td>
+                  <td class="col-title">{item.title}</td>
+                  <td>{item.artist ?? '-'}</td>
                   <td class="mono col-format">
                     {item.codec} {formatSampleRate(item.sample_rate)}/{item.bit_depth}b
                   </td>
                   <td class="col-dur mono">{formatDurationMs(item.duration_ms)}</td>
                   <td class="col-actions">
-                    <button class="mini-btn" onClick={() => props.onRemoveIndex(idx())}>
-                      ✕
+                    <button class="mini-btn" title="Remove from queue" onClick={() => props.onRemoveIndex(idx())}>
+                      <CloseIcon size={10} />
                     </button>
                   </td>
                 </tr>
