@@ -368,13 +368,25 @@ fn run_capture_loop(
             continue;
         }
 
-        // Wait up to ~20 ms when `ready_rx` is empty during active decode (real hardware paces
-        // 5-10 ms per period, whereas an unpaced memory loop would otherwise outrun DecodeThread).
-        if channels.ready_rx.slots() == 0 && !state.is_draining_or_idle() {
-            let mut waited = 0u32;
-            while channels.ready_rx.slots() == 0 && waited < 20 {
+        // Wait briefly when `ready_rx` is empty or holds only a single partial/seek-remainder
+        // block during active decode (real hardware paces ~10 ms per period, whereas an unpaced
+        // test sink must not outrun `DecodeThread` under parallel test CPU contention).
+        if !state.is_draining_or_idle() {
+            if channels.ready_rx.slots() == 0 {
+                let mut waited = 0u32;
+                while channels.ready_rx.slots() == 0 && waited < 100 {
+                    thread::sleep(Duration::from_millis(1));
+                    waited += 1;
+                }
+            }
+            if channels.ready_rx.slots() < 2 {
+                let mut waited = 0u32;
+                while channels.ready_rx.slots() < 2 && waited < 10 {
+                    thread::sleep(Duration::from_millis(1));
+                    waited += 1;
+                }
+            } else {
                 thread::sleep(Duration::from_millis(1));
-                waited += 1;
             }
         } else {
             thread::sleep(Duration::from_millis(1));

@@ -14,7 +14,8 @@ use crossbeam_channel::{Sender, unbounded};
 
 use bp_engine::core::{
     AudioDeviceInfo, EngineCommand, EngineConfig, EngineError, FormatAdaptation, LatencyTier,
-    OutputBackendInfo, OutputPolicy, PlaybackState, SampleFormat, StreamSpec, TrackRef, VolumeMode,
+    OutputBackendInfo, OutputModePreference, OutputPolicy, PlaybackState, SampleFormat,
+    SignalVerdict, StreamSpec, TrackRef, VolumeMode,
 };
 use bp_engine::decoder::prefetch::ResolvedMediaBytes;
 use bp_engine::decoder::{AudioTrackReader, SymphoniaTrackReader};
@@ -734,5 +735,145 @@ fn dsf_seek_preserves_dop_marker_parity_and_exact_samples() {
         "DSF seek at odd frame must align 0x05/0xFA DoP markers cleanly"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+struct SharedOnlyLyingDriverOutput {
+    inner: CaptureOutput,
+    sessions: Arc<Mutex<Vec<bp_engine::verify::CapturedSession>>>,
+}
+
+impl AudioOutput for SharedOnlyLyingDriverOutput {
+    fn enumerate_devices(&self) -> Result<Vec<AudioDeviceInfo>, EngineError> {
+        self.inner.enumerate_devices()
+    }
+
+    fn resolve_device_id(
+        &self,
+        preferred_id: Option<&str>,
+    ) -> Result<AudioDeviceInfo, EngineError> {
+        self.inner.resolve_device_id(preferred_id)
+    }
+
+    fn negotiate_format(
+        &self,
+        device_id: &str,
+        requested: StreamSpec,
+        source_lossless: bool,
+        policy: &OutputPolicy,
+    ) -> Result<NegotiatedFormat, EngineError> {
+        let mut neg = self
+            .inner
+            .negotiate_format(device_id, requested, source_lossless, policy)?;
+        if policy.mode == OutputModePreference::SharedFallback
+            && policy.allow_shared_fallback
+            && !requested.sample_format.is_dsd()
+        {
+            neg.backend = OutputBackendInfo::WasapiShared;
+            neg.non_bitperfect_reasons =
+                vec!["Opt-in WASAPI Shared mode passes through Windows audio mixer".to_owned()];
+        }
+        Ok(neg)
+    }
+
+    fn open_session(
+        &mut self,
+        config: SessionConfig,
+        channels: RenderChannels,
+        telemetry: Arc<AtomicTelemetry>,
+        events_tx: Sender<RenderEvent>,
+    ) -> Result<Box<dyn OutputSession>, (EngineError, RenderChannels)> {
+        if config.negotiated.backend != OutputBackendInfo::WasapiShared {
+            return Err((
+                EngineError::UnsupportedHardwareFormat {
+                    device: config.device_name,
+                    requested: config.negotiated.output_spec,
+                },
+                channels,
+            ));
+        }
+        let _ = &self.sessions;
+        self.inner
+            .open_session(config, channels, telemetry, events_tx)
+    }
+}
+
+#[test]
+fn shared_only_device_refuses_silent_fallback_and_recovers_on_opt_in() {
+    let dir = temp_test_dir("shared_only");
+    let spec = StreamSpec::new(44_100, SampleFormat::I16, 2);
+    let pcm = generate_counter_pcm(spec, 0, 2048);
+    let p = write_file(&dir, "bt.wav", &encode_wav_pcm(spec, &pcm));
+
+    let inner = CaptureOutput::new(CaptureDeviceProfile::ideal());
+    let sessions_arc = inner.captured_sessions();
+    let (_dev_tx, dev_rx) = unbounded();
+
+    let engine = AudioEngine::start(
+        Box::new(SharedOnlyLyingDriverOutput {
+            inner,
+            sessions: Arc::clone(&sessions_arc),
+        }),
+        dev_rx,
+        EngineConfig::default(),
+    );
+    let handle = engine.handle();
+    handle
+        .send(EngineCommand::SetQueue {
+            tracks: vec![TrackRef::from_path(1, p)],
+            start_index: 0,
+        })
+        .expect("queue");
+    handle.send(EngineCommand::Play).expect("play");
+
+    // INV-1: With allow_shared_fallback = false, must stop in Error rather than silently using Shared.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while handle.snapshot().state != PlaybackState::Error {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        handle.snapshot().last_error.expect("err").code,
+        "UNSUPPORTED_FORMAT"
+    );
+    assert!(sessions_arc.lock().expect("lock").is_empty());
+
+    // Now user opts into Auto Shared Fallback -> Engine automatically recovers and finishes cleanly.
+    let opt_in = EngineConfig {
+        clock_lock_silence_ms: 0,
+        output_policy: OutputPolicy {
+            mode: OutputModePreference::ExclusiveEvent,
+            allow_shared_fallback: true,
+            ..OutputPolicy::default()
+        },
+        ..EngineConfig::default()
+    };
+    handle
+        .send(EngineCommand::SetConfig(opt_in))
+        .expect("set config");
+
+    let mut saw_non_bitperfect = false;
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = handle.snapshot();
+        if let Some(report) = snap.signal_path.as_ref()
+            && matches!(report.verdict, SignalVerdict::NonBitPerfect { .. })
+            && report.output_backend == OutputBackendInfo::WasapiShared
+        {
+            saw_non_bitperfect = true;
+        }
+        if snap.state == PlaybackState::Stopped && !sessions_arc.lock().expect("lock").is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "expected shared fallback playback to recover and complete cleanly (state={:?})",
+            snap.state
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(saw_non_bitperfect);
+    engine.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }

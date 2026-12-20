@@ -126,7 +126,7 @@ impl EngineError {
             Self::UnsupportedHardwareFormat { .. } => (
                 "UNSUPPORTED_FORMAT",
                 Some(
-                    "Your DAC driver rejected this native sample rate/bit depth. Bit-perfect mode never silently resamples."
+                    "This device rejected native WASAPI Exclusive playback (common for Bluetooth speakers/headsets or rate-locked drivers). Enable Auto Shared Fallback or switch to an Exclusive DAC."
                         .to_owned(),
                 ),
             ),

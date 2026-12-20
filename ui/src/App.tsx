@@ -241,6 +241,43 @@ export default function App() {
 
   const displayedError = createMemo(() => errorBanner() ?? snapshot().last_error);
 
+  const isFormatError = (err: UiError) =>
+    err.code === 'UNSUPPORTED_FORMAT' ||
+    err.code === 'EXCLUSIVE_NOT_ALLOWED' ||
+    err.code === 'INVALID_PERIOD';
+
+  const alternateExclusiveDevice = createMemo(() =>
+    devices().find(
+      (d) =>
+        d.supports_exclusive &&
+        d.id !== settings().selected_device_id &&
+        !(settings().selected_device_id === null && d.is_default),
+    ),
+  );
+
+  const enableSharedFallbackAndPlay = async () => {
+    const cur = settings();
+    const next: AppSettings = {
+      ...cur,
+      output_policy: {
+        ...cur.output_policy,
+        mode: 'ExclusiveEvent',
+        allow_shared_fallback: true,
+      },
+    };
+    setErrorBanner(null);
+    await handleSaveSettings(next);
+  };
+
+  const switchToDeviceAndPlay = async (deviceId: string) => {
+    setErrorBanner(null);
+    try {
+      setSettings(await api.setAudioDevice(deviceId));
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
   const playTracksSlice = async (tracks: TrackRow[], startIndex: number) => {
     try {
       const ids = tracks.map((t) => t.id);
@@ -434,6 +471,31 @@ export default function App() {
                   <strong class="mono">[{err().code}]</strong> {err().message}
                   <Show when={err().hint}>
                     {(h) => <div class="toast-hint">{h()}</div>}
+                  </Show>
+                  <Show
+                    when={
+                      isFormatError(err()) &&
+                      !settings().output_policy.allow_shared_fallback
+                    }
+                  >
+                    <div class="toast-actions">
+                      <button
+                        class="btn btn-primary"
+                        onClick={() => void enableSharedFallbackAndPlay()}
+                      >
+                        Play via Windows Shared Mode (Non-Bit-Perfect)
+                      </button>
+                      <Show when={alternateExclusiveDevice()}>
+                        {(alt) => (
+                          <button
+                            class="btn btn-secondary"
+                            onClick={() => void switchToDeviceAndPlay(alt().id)}
+                          >
+                            Switch to {alt().name} (Exclusive)
+                          </button>
+                        )}
+                      </Show>
+                    </div>
                   </Show>
                 </div>
                 <button class="icon-btn" onClick={() => setErrorBanner(null)}>

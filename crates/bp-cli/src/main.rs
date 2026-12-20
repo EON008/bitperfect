@@ -41,7 +41,7 @@ fn print_usage() {
     println!("Usage:");
     println!("  bp-cli devices [--json]");
     println!(
-        "  bp-cli play [--device <id-or-name>] [--poll] [--shared] [--silence-ms <0..300>] [--tier low|balanced|safe] <files...>"
+        "  bp-cli play [--device <id-or-name>] [--poll] [--shared] [--auto-shared] [--silence-ms <0..300>] [--tier low|balanced|safe] <files...>"
     );
     println!("  bp-cli verify [--json]");
 }
@@ -190,6 +190,9 @@ fn cmd_play(args: &[String]) -> ExitCode {
             }
             "--shared" => {
                 policy.mode = OutputModePreference::SharedFallback;
+                policy.allow_shared_fallback = true;
+            }
+            "--auto-shared" => {
                 policy.allow_shared_fallback = true;
             }
             "--silence-ms" => {

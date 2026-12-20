@@ -81,7 +81,7 @@ export function SettingsView(props: SettingsViewProps) {
                     <Show when={dev.is_default}>
                       <span class="badge">DEFAULT</span>
                     </Show>
-                    <Show when={dev.supports_exclusive}>
+                    <Show when={dev.supports_exclusive} fallback={<span class="badge badge-amber">SHARED ONLY</span>}>
                       <span class="badge badge-green">EXCLUSIVE</span>
                     </Show>
                     <Show when={dev.supports_hardware_volume}>
@@ -107,18 +107,65 @@ export function SettingsView(props: SettingsViewProps) {
           <label class="field">
             <span>Output Mode</span>
             <select
-              value={props.settings.output_policy.mode}
-              onChange={(e) => handleModeChange(e.currentTarget.value as OutputModePreference)}
+              value={
+                props.settings.output_policy.mode === 'SharedFallback'
+                  ? 'SharedAlways'
+                  : props.settings.output_policy.mode === 'ExclusivePoll'
+                    ? 'ExclusivePoll'
+                    : props.settings.output_policy.allow_shared_fallback
+                      ? 'ExclusiveAutoShared'
+                      : 'ExclusiveOnly'
+              }
+              onChange={(e) => {
+                const choice = e.currentTarget.value;
+                if (choice === 'SharedAlways') {
+                  handleModeChange('SharedFallback');
+                } else if (choice === 'ExclusiveAutoShared') {
+                  patchPolicy({ mode: 'ExclusiveEvent', allow_shared_fallback: true });
+                } else if (choice === 'ExclusivePoll') {
+                  patchPolicy({ mode: 'ExclusivePoll', allow_shared_fallback: false });
+                } else {
+                  patchPolicy({ mode: 'ExclusiveEvent', allow_shared_fallback: false });
+                }
+              }}
             >
-              <option value="ExclusiveEvent">WASAPI Exclusive — Event-Driven (Recommended)</option>
+              <option value="ExclusiveOnly">WASAPI Exclusive Only (Strict Bit-Perfect)</option>
+              <option value="ExclusiveAutoShared">
+                WASAPI Exclusive Preferred (Auto Shared Fallback for Bluetooth / Shared-Only)
+              </option>
               <option value="ExclusivePoll">WASAPI Exclusive — Timer Polling Fallback</option>
-              <option value="SharedFallback">WASAPI Shared — Windows Mixer (Non-Bit-Perfect)</option>
+              <option value="SharedAlways">WASAPI Shared — Windows Mixer (Non-Bit-Perfect)</option>
             </select>
           </label>
 
-          <Show when={props.settings.output_policy.mode === 'SharedFallback'}>
+          <Show
+            when={
+              !props.settings.output_policy.allow_shared_fallback &&
+              props.devices.some(
+                (d) =>
+                  !d.supports_exclusive &&
+                  (props.settings.selected_device_id === null
+                    ? d.is_default
+                    : d.id === props.settings.selected_device_id),
+              )
+            }
+          >
             <div class="warning-banner">
-              Shared Mode routes audio through the Windows CAudioEngine mixer and OS resampler. The Signal Path badge will report <strong>Non-Bit-Perfect</strong>.
+              The selected endpoint does not support WASAPI Exclusive Mode (common on Bluetooth speakers/headsets). Enable Auto Shared Fallback to play through the Windows mixer when Exclusive is unavailable.
+              <div style={{ 'margin-top': '8px' }}>
+                <button
+                  class="btn btn-primary"
+                  onClick={() => patchPolicy({ mode: 'ExclusiveEvent', allow_shared_fallback: true })}
+                >
+                  Enable Auto Shared Fallback
+                </button>
+              </div>
+            </div>
+          </Show>
+
+          <Show when={props.settings.output_policy.allow_shared_fallback}>
+            <div class="warning-banner">
+              Shared fallback is enabled. Devices without Exclusive support (e.g. Bluetooth) will play via the Windows mixer and show an amber <strong>Non-Bit-Perfect</strong> badge.
             </div>
           </Show>
 

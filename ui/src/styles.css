@@ -216,6 +216,13 @@ body,
   font-size: 12px;
 }
 
+.toast-actions {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .content-pane {
   flex: 1;
   overflow-y: auto;
@@ -736,6 +743,11 @@ body,
 .badge-cyan {
   background: var(--cyan-dim);
   color: var(--cyan);
+}
+
+.badge-amber {
+  background: var(--amber-dim);
+  color: var(--amber);
 }
 
 .field {

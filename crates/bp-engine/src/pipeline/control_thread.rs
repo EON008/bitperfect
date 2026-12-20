@@ -10,8 +10,8 @@ use crossbeam_channel::{Receiver, Sender, select, tick};
 
 use crate::core::{
     AudioDeviceInfo, EngineCommand, EngineConfig, EngineError, FormatAdaptation, OutputBackendInfo,
-    OutputPolicy, PlaybackSnapshot, PlaybackState, SampleFormat, SignalPathReport, SignalVerdict,
-    StreamSpec, TrackRef, TransportMode, VolumeMode,
+    OutputModePreference, OutputPolicy, PlaybackSnapshot, PlaybackState, SampleFormat,
+    SignalPathReport, SignalVerdict, StreamSpec, TrackRef, TransportMode, VolumeMode,
 };
 use crate::decoder::CompressedPrefetchCache;
 use crate::output::traits::{
@@ -320,8 +320,13 @@ fn handle_engine_command(ctx: &mut ControlState, cmd: EngineCommand) {
                 let resume_frame = ctx.paused_at_frame;
                 start_playback_at(ctx, ctx.current_index, resume_frame);
             }
-            PlaybackState::Stopped if !ctx.queue.is_empty() => {
-                start_playback_at(ctx, ctx.current_index, 0);
+            PlaybackState::Stopped | PlaybackState::Error if !ctx.queue.is_empty() => {
+                let target = if ctx.state == PlaybackState::Error {
+                    ctx.paused_at_frame
+                } else {
+                    0
+                };
+                start_playback_at(ctx, ctx.current_index, target);
             }
             _ => {}
         },
@@ -343,22 +348,26 @@ fn handle_engine_command(ctx: &mut ControlState, cmd: EngineCommand) {
             perform_seek(ctx, target_frame);
         }
         EngineCommand::SelectDevice { device_id, policy } => {
-            let was_playing = ctx.state == PlaybackState::Playing;
-            let resume_frame = if was_playing {
+            let should_restart = matches!(ctx.state, PlaybackState::Playing | PlaybackState::Error);
+            let resume_frame = if ctx.state == PlaybackState::Playing {
                 ctx.telemetry.snapshot().position_frames
             } else {
                 ctx.paused_at_frame
             };
             ctx.selected_device_id = device_id;
             ctx.config.output_policy = policy;
-            if was_playing {
+            if should_restart && !ctx.queue.is_empty() {
                 start_playback_at(ctx, ctx.current_index, resume_frame);
             }
         }
         EngineCommand::SetConfig(mut cfg) => {
             cfg.clock_lock_silence_ms = cfg.clock_lock_silence_ms.min(300);
             ctx.decode.set_ram_cap(cfg.ram_preload_cap_bytes);
+            let should_retry_error = ctx.state == PlaybackState::Error && !ctx.queue.is_empty();
             ctx.config = cfg;
+            if should_retry_error {
+                start_playback_at(ctx, ctx.current_index, ctx.paused_at_frame);
+            }
         }
         EngineCommand::SetHardwareVolumeDb(db) => {
             if let Some(neg) = &ctx.active_negotiated {
@@ -394,6 +403,7 @@ fn start_playback_at(ctx: &mut ControlState, index: usize, target_frame: u64) {
     teardown_session_only(ctx);
 
     ctx.current_index = index;
+    ctx.paused_at_frame = target_frame;
     ctx.pending_format_change = None;
     ctx.pending_drain_gen = None;
     ctx.pending_gapless.clear();
@@ -412,115 +422,21 @@ fn start_playback_at(ctx: &mut ControlState, index: usize, target_frame: u64) {
         }
     };
 
-    let device = match ctx
-        .output
-        .resolve_device_id(ctx.selected_device_id.as_deref())
-    {
-        Ok(d) => d,
-        Err(err) => {
-            enter_error(ctx, err);
-            return;
-        }
-    };
-
-    let negotiated = match ctx.output.negotiate_format(
-        &device.id,
-        probe.source_spec,
-        probe.source_lossless,
-        &ctx.config.output_policy,
-    ) {
-        Ok(n) => n,
-        Err(err) => {
-            enter_error(ctx, err);
-            return;
-        }
-    };
-
-    ctx.generation = ctx.generation.wrapping_add(1).max(1);
-    let gen_id = ctx.generation;
-    ctx.telemetry.set_generation(gen_id);
-    ctx.decode.publish_generation(gen_id);
-
-    if let Some(rc) = ctx.render_channels.as_mut() {
-        rc.flush_stale(gen_id);
-    }
-
     let next_track = ctx.queue.get(index + 1).cloned();
-    let allow_lossy_float_to_int = !probe.source_lossless;
-    if let Err(err) = ctx.decode.send(DecodeCommand::StartDecoding {
-        track: track.clone(),
-        next_track,
-        output_format: negotiated.output_spec.sample_format,
-        allow_lossy_float_to_int,
-        target_frame,
-        generation: gen_id,
-        ram_preload_cap_bytes: ctx.config.ram_preload_cap_bytes,
-    }) {
-        enter_error(ctx, err);
-        return;
-    }
-
-    // Brief warm-up wait (up to 40 ms) so initial AudioBlock(s) populate `ready_rb` before DAC start.
-    wait_for_initial_block(ctx.render_channels.as_ref(), Duration::from_millis(40));
-
-    let volume_mode = compute_volume_mode(&negotiated, &ctx.config.output_policy);
-    let Some(channels) = ctx.render_channels.take() else {
-        enter_error(
-            ctx,
-            EngineError::InvalidState {
-                message: "RenderChannels missing before open_session".to_owned(),
-            },
-        );
-        return;
-    };
-
-    let sess_cfg = SessionConfig {
-        device_id: device.id.clone(),
-        device_name: device.name.clone(),
-        negotiated: negotiated.clone(),
-        latency_tier: ctx.config.latency_tier,
-        clock_lock_silence_ms: ctx.config.clock_lock_silence_ms,
-        volume_mode,
-        generation: gen_id,
-        initial_track_id: track.id,
-        initial_track_start_frame: target_frame,
-        initial_total_frames: probe.total_frames,
-    };
-
-    match ctx.output.open_session(
-        sess_cfg,
-        channels,
-        Arc::clone(&ctx.telemetry),
-        ctx.render_events_tx.clone(),
-    ) {
-        Ok(sess) => {
-            let hw_frames = sess.hardware_buffer_frames();
-            let report = build_signal_path_report(
-                &probe.source_codec,
-                probe.source_lossless,
-                probe.source_spec,
-                probe.transport_mode,
-                &negotiated,
-                volume_mode,
-                &device.name,
-                hw_frames,
-            );
-            ctx.active_device = Some(device);
-            ctx.active_negotiated = Some(negotiated);
-            ctx.active_track_total_frames = probe.total_frames;
-            ctx.active_reported_track_id = track.id;
-            ctx.telemetry
-                .set_track_bounds(Some(track.id), target_frame, probe.total_frames);
-            ctx.telemetry.set_signal_path(Some(report));
-            ctx.session = Some(sess);
-            set_state(ctx, PlaybackState::Playing);
-        }
-        Err((err, recovered_channels)) => {
-            ctx.render_channels = Some(recovered_channels);
-            let _ = ctx.decode.send(DecodeCommand::PauseFeed);
-            enter_error(ctx, err);
-        }
-    }
+    open_pipeline_with_policy_fallback(
+        ctx,
+        OpenPipelineArgs {
+            track,
+            next_track,
+            source_spec: probe.source_spec,
+            source_codec: probe.source_codec,
+            source_lossless: probe.source_lossless,
+            total_frames: probe.total_frames,
+            transport_mode: probe.transport_mode,
+            target_frame,
+            prefer_continue_pending: false,
+        },
+    );
 }
 
 fn perform_seek(ctx: &mut ControlState, target_frame: u64) {
@@ -707,6 +623,64 @@ fn try_complete_format_change(ctx: &mut ControlState) {
         }
     }
 
+    if let Some(pos) = ctx.queue.iter().position(|t| t.id == pending.next_track.id) {
+        ctx.current_index = pos;
+    }
+    let next_after = ctx.queue.get(ctx.current_index + 1).cloned();
+    open_pipeline_with_policy_fallback(
+        ctx,
+        OpenPipelineArgs {
+            track: pending.next_track,
+            next_track: next_after,
+            source_spec: pending.next_source_spec,
+            source_codec: pending.next_codec,
+            source_lossless: pending.next_lossless,
+            total_frames: pending.next_total_frames,
+            transport_mode: pending.next_transport_mode,
+            target_frame: 0,
+            prefer_continue_pending: true,
+        },
+    );
+}
+
+struct OpenPipelineArgs {
+    track: TrackRef,
+    next_track: Option<TrackRef>,
+    source_spec: StreamSpec,
+    source_codec: String,
+    source_lossless: bool,
+    total_frames: u64,
+    transport_mode: TransportMode,
+    target_frame: u64,
+    prefer_continue_pending: bool,
+}
+
+fn candidate_policies(policy: &OutputPolicy, is_dsd: bool) -> Vec<OutputPolicy> {
+    let mut list = vec![policy.clone()];
+    if policy.mode == OutputModePreference::ExclusiveEvent {
+        let mut poll = policy.clone();
+        poll.mode = OutputModePreference::ExclusivePoll;
+        list.push(poll);
+    }
+    if policy.allow_shared_fallback
+        && !is_dsd
+        && policy.mode != OutputModePreference::SharedFallback
+    {
+        let mut shared = policy.clone();
+        shared.mode = OutputModePreference::SharedFallback;
+        list.push(shared);
+    }
+    list
+}
+
+fn is_retryable_mode_error(err: &EngineError, allow_shared: bool) -> bool {
+    matches!(
+        err,
+        EngineError::UnsupportedHardwareFormat { .. } | EngineError::InvalidDevicePeriod
+    ) || (allow_shared && matches!(err, EngineError::ExclusiveModeNotAllowed))
+}
+
+fn open_pipeline_with_policy_fallback(ctx: &mut ControlState, args: OpenPipelineArgs) {
     let device = match ctx
         .output
         .resolve_device_id(ctx.selected_device_id.as_deref())
@@ -718,108 +692,140 @@ fn try_complete_format_change(ctx: &mut ControlState) {
         }
     };
 
-    let negotiated = match ctx.output.negotiate_format(
-        &device.id,
-        pending.next_source_spec,
-        pending.next_lossless,
+    let policies = candidate_policies(
         &ctx.config.output_policy,
-    ) {
-        Ok(n) => n,
-        Err(err) => {
+        args.source_spec.sample_format.is_dsd(),
+    );
+    let mut last_err: Option<EngineError> = None;
+
+    for (attempt_idx, policy) in policies.iter().enumerate() {
+        let negotiated = match ctx.output.negotiate_format(
+            &device.id,
+            args.source_spec,
+            args.source_lossless,
+            policy,
+        ) {
+            Ok(n) => n,
+            Err(err) => {
+                let retryable = is_retryable_mode_error(&err, policy.allow_shared_fallback);
+                last_err = Some(err);
+                if retryable {
+                    continue;
+                }
+                break;
+            }
+        };
+
+        ctx.generation = ctx.generation.wrapping_add(1).max(1);
+        let gen_id = ctx.generation;
+        ctx.telemetry.set_generation(gen_id);
+        ctx.decode.publish_generation(gen_id);
+
+        if let Some(rc) = ctx.render_channels.as_mut() {
+            rc.flush_stale(gen_id);
+        }
+
+        let allow_lossy_float_to_int = !args.source_lossless;
+        let cmd = if args.prefer_continue_pending && attempt_idx == 0 {
+            DecodeCommand::ContinuePendingNext {
+                track: args.track.clone(),
+                next_track: args.next_track.clone(),
+                output_format: negotiated.output_spec.sample_format,
+                allow_lossy_float_to_int,
+                generation: gen_id,
+            }
+        } else {
+            DecodeCommand::StartDecoding {
+                track: args.track.clone(),
+                next_track: args.next_track.clone(),
+                output_format: negotiated.output_spec.sample_format,
+                allow_lossy_float_to_int,
+                target_frame: args.target_frame,
+                generation: gen_id,
+                ram_preload_cap_bytes: ctx.config.ram_preload_cap_bytes,
+            }
+        };
+
+        if let Err(err) = ctx.decode.send(cmd) {
             enter_error(ctx, err);
             return;
         }
-    };
 
-    ctx.generation = ctx.generation.wrapping_add(1).max(1);
-    let new_gen = ctx.generation;
-    ctx.telemetry.set_generation(new_gen);
-    ctx.decode.publish_generation(new_gen);
+        wait_for_initial_block(ctx.render_channels.as_ref(), Duration::from_millis(40));
 
-    if let Some(rc) = ctx.render_channels.as_mut() {
-        rc.flush_stale(new_gen);
+        let volume_mode = compute_volume_mode(&negotiated, policy);
+        let Some(channels) = ctx.render_channels.take() else {
+            enter_error(
+                ctx,
+                EngineError::InvalidState {
+                    message: "RenderChannels missing before open_session".to_owned(),
+                },
+            );
+            return;
+        };
+
+        let sess_cfg = SessionConfig {
+            device_id: device.id.clone(),
+            device_name: device.name.clone(),
+            negotiated: negotiated.clone(),
+            latency_tier: ctx.config.latency_tier,
+            clock_lock_silence_ms: ctx.config.clock_lock_silence_ms,
+            volume_mode,
+            generation: gen_id,
+            initial_track_id: args.track.id,
+            initial_track_start_frame: args.target_frame,
+            initial_total_frames: args.total_frames,
+        };
+
+        match ctx.output.open_session(
+            sess_cfg,
+            channels,
+            Arc::clone(&ctx.telemetry),
+            ctx.render_events_tx.clone(),
+        ) {
+            Ok(sess) => {
+                let hw_frames = sess.hardware_buffer_frames();
+                let report = build_signal_path_report(
+                    &args.source_codec,
+                    args.source_lossless,
+                    args.source_spec,
+                    args.transport_mode,
+                    &negotiated,
+                    volume_mode,
+                    &device.name,
+                    hw_frames,
+                );
+                ctx.active_device = Some(device);
+                ctx.active_negotiated = Some(negotiated);
+                ctx.active_track_total_frames = args.total_frames;
+                ctx.active_reported_track_id = args.track.id;
+                ctx.telemetry
+                    .set_queue_info(Some(ctx.current_index), ctx.queue.len());
+                ctx.telemetry.set_track_bounds(
+                    Some(args.track.id),
+                    args.target_frame,
+                    args.total_frames,
+                );
+                ctx.telemetry.set_signal_path(Some(report));
+                ctx.session = Some(sess);
+                set_state(ctx, PlaybackState::Playing);
+                return;
+            }
+            Err((err, recovered_channels)) => {
+                ctx.render_channels = Some(recovered_channels);
+                let _ = ctx.decode.send(DecodeCommand::PauseFeed);
+                let retryable = is_retryable_mode_error(&err, policy.allow_shared_fallback);
+                last_err = Some(err);
+                if retryable {
+                    continue;
+                }
+                break;
+            }
+        }
     }
 
-    if let Some(pos) = ctx.queue.iter().position(|t| t.id == pending.next_track.id) {
-        ctx.current_index = pos;
-    }
-    let next_after = ctx.queue.get(ctx.current_index + 1).cloned();
-
-    if let Err(err) = ctx.decode.send(DecodeCommand::ContinuePendingNext {
-        track: pending.next_track.clone(),
-        next_track: next_after,
-        output_format: negotiated.output_spec.sample_format,
-        allow_lossy_float_to_int: !pending.next_lossless,
-        generation: new_gen,
-    }) {
+    if let Some(err) = last_err {
         enter_error(ctx, err);
-        return;
-    }
-
-    wait_for_initial_block(ctx.render_channels.as_ref(), Duration::from_millis(40));
-
-    let volume_mode = compute_volume_mode(&negotiated, &ctx.config.output_policy);
-    let Some(channels) = ctx.render_channels.take() else {
-        enter_error(
-            ctx,
-            EngineError::InvalidState {
-                message: "RenderChannels missing during format reconfigure".to_owned(),
-            },
-        );
-        return;
-    };
-
-    let sess_cfg = SessionConfig {
-        device_id: device.id.clone(),
-        device_name: device.name.clone(),
-        negotiated: negotiated.clone(),
-        latency_tier: ctx.config.latency_tier,
-        clock_lock_silence_ms: ctx.config.clock_lock_silence_ms,
-        volume_mode,
-        generation: new_gen,
-        initial_track_id: pending.next_track.id,
-        initial_track_start_frame: 0,
-        initial_total_frames: pending.next_total_frames,
-    };
-
-    match ctx.output.open_session(
-        sess_cfg,
-        channels,
-        Arc::clone(&ctx.telemetry),
-        ctx.render_events_tx.clone(),
-    ) {
-        Ok(sess) => {
-            let hw_frames = sess.hardware_buffer_frames();
-            let report = build_signal_path_report(
-                &pending.next_codec,
-                pending.next_lossless,
-                pending.next_source_spec,
-                pending.next_transport_mode,
-                &negotiated,
-                volume_mode,
-                &device.name,
-                hw_frames,
-            );
-            ctx.active_device = Some(device);
-            ctx.active_negotiated = Some(negotiated);
-            ctx.active_track_total_frames = pending.next_total_frames;
-            ctx.active_reported_track_id = pending.next_track.id;
-            ctx.telemetry
-                .set_queue_info(Some(ctx.current_index), ctx.queue.len());
-            ctx.telemetry.set_track_bounds(
-                Some(pending.next_track.id),
-                0,
-                pending.next_total_frames,
-            );
-            ctx.telemetry.set_signal_path(Some(report));
-            ctx.session = Some(sess);
-            set_state(ctx, PlaybackState::Playing);
-        }
-        Err((err, recovered)) => {
-            ctx.render_channels = Some(recovered);
-            let _ = ctx.decode.send(DecodeCommand::PauseFeed);
-            enter_error(ctx, err);
-        }
     }
 }
 
@@ -957,6 +963,7 @@ fn teardown_to_stopped(ctx: &mut ControlState) {
 
 fn enter_error(ctx: &mut ControlState, err: EngineError) {
     teardown_session_only(ctx);
+    ctx.telemetry.set_signal_path(None);
     ctx.telemetry.set_error(Some(err.to_ui_error()));
     set_state(ctx, PlaybackState::Error);
 }
@@ -979,6 +986,12 @@ fn wait_for_initial_block(channels: Option<&RenderChannels>, max_wait: Duration)
     };
     let start = Instant::now();
     while rc.ready_rx.slots() == 0 && start.elapsed() < max_wait {
+        thread::sleep(Duration::from_millis(1));
+    }
+    // Give DecodeThread a brief window to push a second block if the first seek packet was tiny.
+    let tail_wait = Duration::from_millis(5).min(max_wait.saturating_sub(start.elapsed()));
+    let tail_start = Instant::now();
+    while rc.ready_rx.slots() < 2 && tail_start.elapsed() < tail_wait {
         thread::sleep(Duration::from_millis(1));
     }
 }

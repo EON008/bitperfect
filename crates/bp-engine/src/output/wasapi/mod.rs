@@ -11,7 +11,8 @@ use crossbeam_channel::Sender;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_EXCLUSIVE, DEVICE_STATE_ACTIVE, ENDPOINT_HARDWARE_SUPPORT_VOLUME,
+    AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_SHAREMODE_EXCLUSIVE,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, ENDPOINT_HARDWARE_SUPPORT_VOLUME,
     IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
@@ -142,6 +143,7 @@ fn inspect_device_info(
     let mut supported_formats = Vec::new();
     let mut supports_exclusive = false;
     let mut max_channels = 2u16;
+    let mut first_exclusive_spec: Option<StreamSpec> = None;
 
     if let Ok(client) = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) } {
         // Check Shared mix format for maximum channel hint.
@@ -169,6 +171,9 @@ fn inspect_device_info(
                 if hr == S_OK_HR {
                     supports_exclusive = true;
                     fmt_supported = true;
+                    if first_exclusive_spec.is_none() {
+                        first_exclusive_spec = Some(spec);
+                    }
                     if !supported_rates.contains(&rate) {
                         supported_rates.push(rate);
                     }
@@ -178,6 +183,17 @@ fn inspect_device_info(
                 supported_formats.push(fmt);
             }
         }
+    }
+
+    // Some Windows drivers (notably Bluetooth A2DP) return S_OK from IsFormatSupported(EXCLUSIVE)
+    // but reject Initialize(EXCLUSIVE) with AUDCLNT_E_UNSUPPORTED_FORMAT. Verify initialization cleanly.
+    if supports_exclusive
+        && let Some(probe_spec) = first_exclusive_spec
+        && !verify_exclusive_initializable(device, probe_spec)
+    {
+        supports_exclusive = false;
+        supported_rates.clear();
+        supported_formats.clear();
     }
 
     supported_rates.sort_unstable();
@@ -192,6 +208,50 @@ fn inspect_device_info(
         supported_sample_rates: supported_rates,
         supported_formats,
     })
+}
+
+fn verify_exclusive_initializable(device: &IMMDevice, spec: StreamSpec) -> bool {
+    let wfx = build_waveformat_extensible(spec);
+    let mut def_period = 100_000i64;
+    if let Ok(probe_client) = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) } {
+        let mut min_p = 0i64;
+        if unsafe { probe_client.GetDevicePeriod(Some(&mut def_period), Some(&mut min_p)) }.is_ok()
+        {
+            def_period = def_period.max(10_000);
+        } else {
+            def_period = 100_000;
+        }
+    }
+
+    for (flags, dur, period) in [
+        (AUDCLNT_STREAMFLAGS_EVENTCALLBACK, def_period, def_period),
+        (0, def_period.saturating_mul(3), 0),
+    ] {
+        let client_res = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) };
+        let Ok(client) = client_res else {
+            continue;
+        };
+        let res = unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                flags,
+                dur,
+                period,
+                (&raw const wfx).cast(),
+                None,
+            )
+        };
+        match res {
+            Ok(()) => return true,
+            Err(err) => {
+                let hr = err.code();
+                if hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED || hr == AUDCLNT_E_DEVICE_IN_USE {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 impl AudioOutput for WasapiOutput {
@@ -367,6 +427,14 @@ impl AudioOutput for WasapiOutput {
                     return Err(mapped);
                 }
                 last_err = Some(mapped);
+            }
+
+            if policy_clone.allow_shared_fallback && !requested.sample_format.is_dsd() {
+                if let Ok(shared) =
+                    negotiate_shared_format(&client, requested, supports_hardware_volume, &dev_name)
+                {
+                    return Ok(shared);
+                }
             }
 
             Err(last_err.unwrap_or(EngineError::UnsupportedHardwareFormat {
