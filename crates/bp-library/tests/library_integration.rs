@@ -326,4 +326,3 @@ fn fts5_search_and_playlists_crud_10k_scale() -> TestResult {
 
     Ok(())
 }
-

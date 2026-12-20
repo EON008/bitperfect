@@ -216,4 +216,3 @@ pub fn parse_sample_format(s: &str) -> Option<SampleFormat> {
         _ => None,
     }
 }
-
