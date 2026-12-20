@@ -1,0 +1,13 @@
+{
+  "skills": {
+    "unslop": {
+      "commit": "6e5454d3122958dd6a90e7299668a37cf2440ec3",
+      "computedHash": "4bbcb6719a8f0f6f7fb46752e1c360791d7758a837708e300a06fc7d6907938c",
+      "installMode": "copy",
+      "skillPath": "harness/pstack/claude-code/skills/unslop/SKILL.md",
+      "source": "cursor/plugins",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
