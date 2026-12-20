@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "tauri:dev": "cargo tauri dev -- --no-default-features"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

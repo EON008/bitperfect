@@ -258,4 +258,15 @@ mod tests {
             Some(SampleFormat::DoP24)
         );
     }
+
+    #[cfg(feature = "custom-protocol")]
+    #[test]
+    fn custom_protocol_embeds_frontend_assets() {
+        const {
+            assert!(
+                !cfg!(dev),
+                "default cargo build/run must embed ui/dist rather than requiring localhost:1420"
+            );
+        }
+    }
 }

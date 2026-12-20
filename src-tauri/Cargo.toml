@@ -8,6 +8,10 @@ rust-version = "1.92"
 [lints]
 workspace = true
 
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build.workspace = true
 

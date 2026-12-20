@@ -4,6 +4,14 @@
   "version": "0.1.0",
   "identifier": "dev.bitperfect.player",
   "build": {
+    "beforeDevCommand": {
+      "script": "pnpm dev",
+      "cwd": "../ui"
+    },
+    "beforeBuildCommand": {
+      "script": "pnpm build",
+      "cwd": "../ui"
+    },
     "frontendDist": "../ui/dist",
     "devUrl": "http://localhost:1420"
   },
