@@ -1,0 +1,19 @@
+[package]
+name = "bp-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.85"
+
+[features]
+default = []
+asio = ["dep:bp-output-asio"]
+
+[lints]
+workspace = true
+
+[dependencies]
+bp-engine.workspace = true
+bp-output-asio = { path = "../bp-output-asio", optional = true }
+crossbeam-channel.workspace = true
+serde_json.workspace = true

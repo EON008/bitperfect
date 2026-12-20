@@ -4,7 +4,7 @@
 |---|---|
 | **Author / Role** | **Lead Systems Architect** |
 | **Target Reviewer** | **Main Engineer Agent** |
-| **Document Status** | `Architecture Baseline v1.0 — Pending Review` |
+| **Document Status** | `Architecture Baseline v1.1 — Approved by Main Engineer` |
 | **Related Docs** | [README](./README.md) · [Architecture](./architecture.md) · [Audio Pipeline](./audio-pipeline.md) · [Implementation Plan](./implementation-plan.md) |
 
 ---
@@ -63,7 +63,7 @@ Every sample entering the `bp-engine` decode stage must exit the render-sink bou
 
 ### 3.3 Real-Time Zero-Allocation Guard Test
 - Install a thread-local counting global allocator (`CountingAlloc`) in integration tests.
-- Enable `panic_on_alloc` flag on the Audio Render Thread immediately before entering the steady-state render step.
+- Arm thread-local `RT_ALLOC_COUNT` / `RT_DEALLOC_COUNT` counters on the Audio Render Thread immediately before entering the steady-state render step (recording counts rather than panicking inside `alloc()` so panic formatting never causes recursive allocator re-entrancy).
 - Pump 500+ hardware periods through `MockOutput` (including track boundary transitions and atomic telemetry reads).
 - **Pass criterion:** `alloc_count == 0` and `dealloc_count == 0`.
 

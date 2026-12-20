@@ -1,0 +1,23 @@
+[package]
+name = "bp-output-asio"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+rust-version = "1.85"
+
+[features]
+default = []
+asio-sdk = ["dep:ndsd-asio-sys"]
+
+[lints]
+workspace = true
+
+[dependencies]
+bp-engine.workspace = true
+crossbeam-channel.workspace = true
+ndsd-asio-sys = { version = "0.2.5", optional = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+] }

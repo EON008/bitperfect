@@ -4,7 +4,7 @@
 |---|---|
 | **Author / Role** | **Lead Systems Architect** |
 | **Target Reviewer** | **Main Engineer Agent** |
-| **Document Status** | `Architecture Baseline v1.0 â€” Pending Review` |
+| **Document Status** | `Architecture Baseline v1.1 — Approved by Main Engineer` |
 | **Related Docs** | [README](./README.md) Â· [Audio Pipeline](./audio-pipeline.md) Â· [Implementation Plan](./implementation-plan.md) Â· [Verification](./verification-and-testing.md) |
 
 ---
@@ -176,15 +176,18 @@ sequenceDiagram
     Note over DEC,DAC: Mixed-Rate Transition (44.1k/16 -> 96k/24)
     DEC->>RB: push AudioBlock(gen=1, track=B, END_OF_TRACK | FORMAT_CHANGE_NEXT)
     DEC->>CTRL: Notify FormatChangePending(new_spec = 96k/24)
-    RT->>DAC: drain remaining frames in final block
+    RT->>DAC: drain remaining frames + wait IAudioClock >= final_audio_frame
     RT->>CTRL: Notify DrainComplete(gen=1)
-    CTRL->>RT: Reconfigure(new_spec = 96k/24, clock_lock_ms)
-    RT->>DAC: Stop -> Release IAudioClient -> Init(96k/24) -> Pre-fill -> Start
+    CTRL->>RT: close_and_join() -> returns RenderChannels
+    RT->>DAC: Stop -> Release IAudioClient -> CoUninitialize
+    CTRL->>RT: open_session(new_spec = 96k/24, RenderChannels, clock_lock_ms)
+    RT->>DAC: CoInitializeEx(MTA) -> Init(96k/24) -> Pre-fill -> Start
     CTRL->>DEC: ResumeDecode(gen=2)
 
-    Note over CTRL,RT: O(1) Seek
+    Note over CTRL,RT: O(1) Seek (Playing or PausedLocked)
     CTRL->>CTRL: atomic_gen.fetch_add(1) -> gen=3
     CTRL->>DEC: Seek(track=B, target_frame, gen=3)
+    CTRL->>RT: RenderCommand::FlushStaleBlocks(gen=3) (if PausedLocked)
     RT->>RB: pop blocks where block.generation < 3 -> immediately recycle to free_rb
     DEC->>RB: push fresh AudioBlock(gen=3, start_frame=target_frame)
 ```
@@ -257,13 +260,13 @@ In WASAPI Exclusive mode, `IAudioClient::Stop()` retains the exclusive hardware 
 ### 6.2 Windows Desktop Integration
 - **SMTC (`SystemMediaTransportControls`):** Syncs Play/Pause/Next/Prev media keys, track metadata, and thumbnail with Windows shell/lock screen via the `windows` crate.
 - **Power Management:** Calls `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` while in `Playing` state (cleared on `Paused*`/`Stopped`) so Windows never sleeps mid-album.
-- **System Tray & "Pure Audio Mode":** Closing the main window minimizes to tray; an optional **"Destroy WebView2 on Tray"** preference tears down the WebView2 instance during unattended listening (saving ~80â€“150 MB RAM and eliminating Chromium background timers) and recreates it on tray click.
+- **System Tray & "Pure Audio Mode":** Closing the main window minimizes to tray; an optional **"Destroy WebView2 on Tray"** preference tears down the WebView2 `WebviewWindow` during unattended listening (saving ~80–150 MB RAM and eliminating Chromium background timers) while keeping a minimal hidden Win32 helper/owner `HWND` alive so SMTC media keys and tray actions remain active until the WebView2 window is recreated.
 - **Minimal Tauri v2 Capabilities:** Grant only core window/tray/shortcut permissions; do **not** enable broad `fs:allow-read` scopes in WebView2 because all audio file access happens inside Rust.
 
 ---
 
-## 7. Architect Review Checkpoints (For Main Engineer Agent)
+## 7. Architect Review Checkpoints (Signed Off)
 
-1. **Pool Capacity:** Confirm `128 Ã— 128 KiB` (`16 MiB`) fixed `AudioBlock` pool covers worst-case `384 kHz / 24-in-32` jitter (~5.4 s buffered) without excessive memory overhead on 8 GB systems.
-2. **Decode Lookahead:** Confirm pre-opening the next track when remaining playback time drops below `8 seconds` (or immediately for short tracks) is sufficient for spinning HDD / SMB NAS shares.
-3. **COM Teardown Ordering:** Confirm Render Thread exits and releases `IAudioClient` *before* `CoUninitialize()` runs on that same thread (never dropping COM interfaces across thread boundaries).
+1. **Pool Capacity:** Confirmed `128 × 128 KiB` (`16 MiB`) fixed `AudioBlock` pool covers worst-case `384 kHz / 24-in-32` (~5.45 s), `DSD256 DoP` (~2.97 s), and `192 kHz 7.1` (~2.73 s) without excessive overhead; `OutputSession::close_and_join` and failed `open_session` MUST return `RenderChannels` so the pool is never dropped across format changes.
+2. **Decode Lookahead:** Confirmed pre-opening the next track at `< 8 s` remaining, with compressed RAM preloading (`<= 512 MiB`, shared by canonical path across CUE tracks) offloaded to a dedicated **Prefetch I/O Thread** so slow SMB/HDD reads never stall the Decode Thread.
+3. **COM Teardown Ordering:** Confirmed Render Thread owns all COM lifecycle (`PauseLocked`/`ResumeLocked`/`IAudioEndpointVolume` dispatched via `RenderCommand`) and releases `IAudioClient` *before* `CoUninitialize()` runs on that same thread.

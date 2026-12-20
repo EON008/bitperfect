@@ -4,7 +4,7 @@
 |---|---|
 | **Author / Role** | **Lead Systems Architect** |
 | **Target Reviewer** | **Main Engineer Agent** |
-| **Document Status** | `Architecture Baseline v1.0 — Pending Review` |
+| **Document Status** | `Architecture Baseline v1.1 — Approved by Main Engineer` |
 | **Related Docs** | [README](./README.md) · [Architecture](./architecture.md) · [Audio Pipeline](./audio-pipeline.md) · [Verification](./verification-and-testing.md) |
 
 ---
@@ -15,7 +15,7 @@ Every phase ends with **hard verification exit criteria**. Do not begin Phase N+
 
 ### Phase 0 — Workspace Bootstrap & Tooling
 - **Scope:** Initialize Git repo, Cargo workspace (`crates/bp-engine`, `crates/bp-library`, `crates/bp-cli`, `src-tauri`), strict workspace clippy lints (`unwrap_used` / `expect_used` denied in `bp-engine` render paths), `.rustfmt.toml`, and GitHub Actions Windows (`windows-latest`) CI skeleton.
-- **Deliverables:** Compiling empty workspace (`cargo check --workspace`), pinned MSRV (`Rust 1.85+`), Windows SDK & MSVC toolchain verification script.
+- **Deliverables:** Compiling empty workspace (`cargo check --workspace`), pinned MSRV (`Rust 1.85+` for headless crates `bp-engine` / `bp-library` / `bp-cli`, `Rust 1.92+` for `src-tauri` matching `tauri 2.13.1`), Windows SDK & MSVC toolchain verification script.
 - **Exit Criteria:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` pass cleanly on Windows x64.
 
 ---
@@ -99,18 +99,18 @@ pub trait AudioOutput: Send + 'static {
     fn open_session(
         &mut self,
         config: SessionConfig,
-        ready_rb: rtrb::Consumer<AudioBlock>,
-        free_rb: rtrb::Producer<AudioBlock>,
+        channels: RenderChannels,
         telemetry: Arc<AtomicTelemetry>,
         events_tx: crossbeam_channel::Sender<RenderEvent>,
-    ) -> Result<Box<dyn OutputSession>, EngineError>;
+    ) -> Result<Box<dyn OutputSession>, (EngineError, RenderChannels)>;
 }
 
 pub trait OutputSession: Send {
     fn signal_stop(&self); // Signals Windows `stop_event` immediately (lock-free)
-    fn pause_locked(&mut self) -> Result<u64, EngineError>; // Stops clock, returns IAudioClock frame
-    fn resume_locked(&mut self) -> Result<(), EngineError>;
-    fn close_and_join(self: Box<Self>) -> Result<(), EngineError>;
+    fn pause_locked(&mut self) -> Result<u64, EngineError>; // Dispatches RenderCommand to MTA Render Thread
+    fn resume_locked(&mut self) -> Result<(), EngineError>; // Dispatches RenderCommand to MTA Render Thread
+    fn flush_stale_blocks(&mut self, min_gen: u64) -> Result<(), EngineError>;
+    fn close_and_join(self: Box<Self>) -> Result<RenderChannels, EngineError>;
 }
 
 pub enum EngineCommand {
@@ -165,7 +165,7 @@ CREATE TABLE cover_art (
 
 CREATE TABLE artists (
     id              INTEGER PRIMARY KEY,
-    name            TEXT NOT NULL,
+    name            TEXT NOT NULL UNIQUE COLLATE NOCASE,
     sort_name       TEXT NOT NULL
 );
 
@@ -174,7 +174,8 @@ CREATE TABLE albums (
     title           TEXT NOT NULL,
     album_artist_id INTEGER REFERENCES artists(id),
     release_year    INTEGER,
-    cover_sha256    TEXT REFERENCES cover_art(sha256)
+    cover_sha256    TEXT REFERENCES cover_art(sha256),
+    UNIQUE(title, album_artist_id, release_year)
 );
 
 CREATE TABLE cue_sheets (
@@ -224,9 +225,9 @@ CREATE TABLE playlist_items (
     PRIMARY KEY (playlist_id, position)
 );
 
--- Instant full-text search across title, album, and artist
+-- Instant full-text search across title, album, and artist (maintained synchronously by library store)
 CREATE VIRTUAL TABLE tracks_fts USING fts5(
-    title, album_title, artist_name, content=''
+    title, album_title, artist_name
 );
 ```
 

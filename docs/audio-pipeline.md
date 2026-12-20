@@ -4,7 +4,7 @@
 |---|---|
 | **Author / Role** | **Lead Systems Architect** |
 | **Target Reviewer** | **Main Engineer Agent** |
-| **Document Status** | `Architecture Baseline v1.0 — Pending Review` |
+| **Document Status** | `Architecture Baseline v1.1 — Approved by Main Engineer` |
 | **Related Docs** | [README](./README.md) · [Architecture](./architecture.md) · [Implementation Plan](./implementation-plan.md) · [Verification](./verification-and-testing.md) |
 
 ---
@@ -83,18 +83,19 @@ When decoding multichannel files, map Symphonia's `Channels` bitmask explicitly 
 
 ---
 
-## 3. Symphonia Decoding & Exact Integer Packing
+## 3. Symphonia `0.6.1` Decoding & Exact Integer Packing
 
 ### 3.1 Strict Ban on Float Conversion Helpers
-`symphonia::core::audio::SampleBuffer::<f32>::copy_interleaved_ref` **MUST NEVER BE USED** for integer sources. `f32` has only 24 bits of significand (including implicit bit), so converting `S32` → `f32` → `S32` destroys the bottom 8 bits and introduces asymmetric normalization quirks at `-2^(N-1)` vs `+2^(N-1)-1`.
+`SampleBuffer::<f32>` or any float conversion helper (`GenericAudioBufferRef::copy_to_vec_interleaved::<f32>` / `f64`) **MUST NEVER BE USED** for integer sources. `f32` has only 24 bits of significand (including implicit bit), so converting `S32` → `f32` → `S32` destroys the bottom 8 bits and introduces asymmetric normalization quirks at `-2^(N-1)` vs `+2^(N-1)-1`.
 
 ### 3.2 Exact Planar-to-Interleaved Integer Packing Matrix
 
-Symphonia outputs planar `AudioBufferRef` frames. Pack directly into `AudioBlock::data` in integer space:
+Symphonia `0.6.1` outputs planar `GenericAudioBufferRef<'_>` frames. Pack directly into `AudioBlock::data` in integer space (preserving `codec_params.bits_per_sample` such as 20-bit masters in `wValidBitsPerSample`):
 
-| Symphonia `AudioBufferRef` | Target `SampleFormat` | Exact Bit Operation (Little-Endian) | Bit-Perfect? |
+| Symphonia `GenericAudioBufferRef` | Target `SampleFormat` | Exact Bit Operation (Little-Endian) | Bit-Perfect? |
 |---|---|---|---|
 | `S16(buf)` | `I16` | `sample.to_le_bytes()` (2 bytes) | Yes (`BitPerfect`) |
+| `S16(buf)` | `I24P` | `let v = (sample as i32) << 8; [v as u8, (v >> 8) as u8, (v >> 16) as u8]` | Yes (`LosslessZeroPadded`) |
 | `S16(buf)` | `I24In32` | `((sample as i32) << 16).to_le_bytes()` (4 bytes, LSBs `0x0000`) | Yes (`LosslessZeroPadded`) |
 | `S16(buf)` | `I32` | `((sample as i32) << 16).to_le_bytes()` | Yes (`LosslessZeroPadded`) |
 | `S24(buf)` | `I24P` | `let v = sample.inner(); [v as u8, (v >> 8) as u8, (v >> 16) as u8]` | Yes (`BitPerfect`) |
@@ -102,13 +103,16 @@ Symphonia outputs planar `AudioBufferRef` frames. Pack directly into `AudioBlock
 | `S32(buf)` | `I32` | `sample.to_le_bytes()` (4 bytes) | Yes (`BitPerfect`) |
 | `F32(buf)` *(native WAV/AIFF float)* | `F32` | `sample.to_le_bytes()` (4 bytes) | Yes (`BitPerfect`) |
 | `F32(buf)` *(MP3/AAC/Vorbis lossy)* | `F32` or `I24In32` | Native `F32` if DAC accepts `IEEE_FLOAT`, else explicit clamp/convert badged `NonBitPerfect` | No (lossy source) |
-| `U8(buf)` *(8-bit WAV)* | `I16` | `(((sample as i16) - 128) << 8).to_le_bytes()` | Yes (`LosslessZeroPadded`) |
+| `F64(buf)` *(64-bit float WAV/AIFF)* | `F32` | Explicit cast `sample as f32` badged `NonBitPerfect` (precision reduced to 32-bit float) | No |
+| `U8(buf)` *(8-bit unsigned WAV)* | `I16` | `(((sample as i16) - 128) << 8).to_le_bytes()` | Yes (`LosslessZeroPadded`) |
+| `S8(buf)` *(8-bit signed AIFF)* | `I16` | `((sample as i16) << 8).to_le_bytes()` | Yes (`LosslessZeroPadded`) |
+| `U16`/`U24`/`U32` | `I16`/`I24In32`/`I32` | XOR sign bit (`^ (1 << (N-1))`) then pack identically to signed lane | Yes |
 
 > [!CAUTION]
 > **Symphonia `S24` Alignment Trap:** `symphonia_core::sample::i24::inner()` returns a **sign-extended `i32` in the lower 24 bits** (`[-8_388_608, 8_388_607]`). Passing `sample.inner()` directly into WASAPI `I24In32` without `<< 8` shifts audio down by -48 dB and corrupts the valid bit window. Always shift left by 8 and assert `(packed_i32 & 0xFF) == 0` in debug/verify builds.
 
 ### 3.3 Sample-Accurate Seeking & Error Isolation
-- **Seeking:** Invoke `FormatReader::seek(SeekMode::Coarse, SeekTo::TimeStamp { ts, track_id })`, reset decoder state, and discard exact leading frames until `decoded_ts == target_frame`. This guarantees frame-accurate seeking on FLAC/ALAC/WAV and exact CUE track boundaries.
+- **Seeking:** Convert `target_frame` to container timestamp ticks using `track.codec_params.time_base`, invoke `FormatReader::seek(SeekMode::Coarse, SeekTo::TimeStamp { ts, track_id })`, reset decoder state, discard whole packets ending before `target_frame`, and **slice intra-packet leading frames** (`target_frame - packet_start_frame`) from the packet containing `target_frame`. This guarantees exact frame-accurate seeking on FLAC/ALAC/WAV/MP4 and exact CUE track boundaries.
 - **Corrupt Frame Isolation:** On `symphonia::core::errors::Error::DecodeError`, increment track error counter, log to diagnostic buffer (off RT thread), and skip up to `N` consecutive bad packets (`N = 5`) before failing the track cleanly without crashing the Decode Thread or stalling the Render Thread.
 
 ---
@@ -198,9 +202,11 @@ unsafe {
    On each `wasapi_event` wake, request the full `buffer_frame_count` via `render_client.GetBuffer(buffer_frame_count)`. **Do NOT subtract `GetCurrentPadding()`** — in Event-Driven Exclusive mode, the endpoint double-buffers full periods and expects a full `buffer_frame_count` write per wake.
 3. **Timer-Polling Fallback (`WasapiExclusivePoll`):**
    Some legacy SPDIF/PCIe drivers advertise Exclusive support but fail to signal event handles reliably. Provide an opt-in per-device toggle (`EventDriven` vs. `Polling`) that omits `AUDCLNT_STREAMFLAGS_EVENTCALLBACK`, uses a 2x–4x period buffer, sleeps half a period via `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)`, and writes `buffer_frame_count - padding`.
-4. **Hardware Position Tracking (`IAudioClock`):**
-   Read `audio_clock.GetPosition()` and divide by `audio_clock.GetFrequency()` to track exact DAC-consumed position, publishing to `AtomicU64` for UI progress and exact `PausedReleased` resume checkpoints.
-5. **Underrun (Xrun) Behavior:**
+4. **Hardware Position Tracking (`IAudioClock` + Stream-to-Track Map):**
+   Read `audio_clock.GetPosition()` and convert using `u128` arithmetic (`(pos as u128 * sample_rate as u128) / freq as u128`) into DAC-consumed stream frames, then map through a pre-allocated Render-Thread local 32-entry `StreamPositionMap` (`stream_frame_start -> (generation, track_id, track_start_frame)`) to publish exact DAC-audible `(active_track_id, position_frames)` to `AtomicTelemetry` and exact `PausedReleased` resume checkpoints.
+5. **EOS Hardware Drain Before Teardown:**
+   When consuming `END_OF_TRACK | FORMAT_CHANGE_NEXT` or `END_OF_QUEUE`, record `final_audio_stream_frame` and continue writing zero-filled periods until `IAudioClock` confirms `dac_stream_frames >= final_audio_stream_frame` (bounded by a 3-buffer safety timeout) before emitting `DrainComplete` and stopping `IAudioClient`.
+6. **Underrun (Xrun) Behavior:**
    If `ready_rb` is empty when the hardware demands a buffer, fill the missing tail with silence (`0x00`), increment `xrun_count: AtomicU64`, and never block waiting for the Decode Thread.
 
 ### 4.4 Windows Audio Error Handling Matrix

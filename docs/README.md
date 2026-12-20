@@ -5,7 +5,7 @@
 | **Project** | `bitperfect` (Windows Audio-Only Bit-Perfect Music Player) |
 | **Author / Role** | **Lead Systems Architect** |
 | **Target Reviewer** | **Main Engineer Agent** |
-| **Document Status** | `Architecture Baseline v1.0 — Ready for Main Engineer Review` |
+| **Document Status** | `Architecture Baseline v1.1 — Approved by Main Engineer` |
 | **Target Platform** | Windows 10 / 11 (`x86_64-pc-windows-msvc`) |
 | **Core Stack** | Rust (Workspace) · Windows Core Audio / WASAPI (`windows` crate) · Symphonia · SQLite · Tauri v2 |
 
@@ -76,12 +76,12 @@ The Main Engineer Agent should treat these seven invariants as **hard merge gate
 
 ## 6. Main Engineer Review Sign-Off Checklist
 
-Before starting Phase 0 scaffolding, the Main Engineer Agent should review and sign off on:
+Before starting Phase 0 scaffolding, the Main Engineer Agent reviewed and signed off on:
 
-- [ ] Workspace crate boundaries & dependency graph (`architecture.md` §2)
-- [ ] `AudioBlock` dual-SPSC pool sizing & `generation` flush protocol (`architecture.md` §3)
-- [ ] Control Thread state machine including `PausedLocked` → `PausedReleased` (`architecture.md` §4)
-- [ ] WASAPI Exclusive Event-Driven init sequence, pre-fill rule & alignment retry math (`audio-pipeline.md` §4)
-- [ ] Symphonia integer packers & `S24 << 8` MSB-alignment contract (`audio-pipeline.md` §3)
-- [ ] SQLite WAL schema & Tauri v2 IPC contract (`implementation-plan.md` §3–4)
-- [ ] Open product defaults: UI framework, DoP phase timing, and project license (`implementation-plan.md` §7)
+- [x] Workspace crate boundaries & dependency graph (`architecture.md` §2)
+- [x] `AudioBlock` dual-SPSC pool sizing & `generation` flush protocol (`architecture.md` §3 — refined with `RenderChannels` ownership return)
+- [x] Control Thread state machine including `PausedLocked` → `PausedReleased` (`architecture.md` §4 — refined with `RenderCommand` COM isolation & paused stale-block flush)
+- [x] WASAPI Exclusive Event-Driven init sequence, pre-fill rule & alignment retry math (`audio-pipeline.md` §4 — refined with EOS `IAudioClock` drain wait & stream-to-track frame map)
+- [x] Symphonia `0.6.1` integer packers & `S24 << 8` MSB-alignment contract (`audio-pipeline.md` §3 — extended to `GenericAudioBufferRef`, `S8`/`U16-32`/`F64`, 20-bit depth, and intra-packet seek slicing)
+- [x] SQLite WAL schema & Tauri v2 IPC contract (`implementation-plan.md` §3–4 — refined with external/trigger FTS5 sync, artist/album uniqueness, and separated SMTC `HWND` for Pure Audio Mode)
+- [x] Open product defaults: SolidJS + TS + Vite, DoP in Phase 4, Dual MIT/Apache-2.0 (+ opt-in ASIO GPLv3 feature), FLAC/WAV/ALAC/AIFF in v1 (`implementation-plan.md` §7)
