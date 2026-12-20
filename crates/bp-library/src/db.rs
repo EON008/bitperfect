@@ -544,7 +544,13 @@ impl LibraryDb {
         let conn = self.lock_conn()?;
         let total_tracks = query_count(&conn, "SELECT COUNT(*) FROM tracks")?;
         let total_albums = query_count(&conn, "SELECT COUNT(*) FROM albums")?;
-        let total_artists = query_count(&conn, "SELECT COUNT(*) FROM artists")?;
+        let total_artists = query_count(
+            &conn,
+            "SELECT COUNT(DISTINCT COALESCE(al.album_artist_id, t.artist_id))
+             FROM tracks t
+             LEFT JOIN albums al ON al.id = t.album_id
+             WHERE COALESCE(al.album_artist_id, t.artist_id) IS NOT NULL",
+        )?;
         Ok(LibrarySnapshot {
             roots,
             total_tracks,
@@ -589,7 +595,8 @@ impl LibraryDb {
         Ok(rows)
     }
 
-    /// List artists with track and album counts.
+    /// List primary album artists (falling back to track artist for album-less tracks)
+    /// so featured-artist combinations on an album do not clutter the artist index.
     pub fn list_artists(&self) -> Result<Vec<ArtistSummary>, LibraryError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
@@ -597,9 +604,16 @@ impl LibraryDb {
                 ar.id,
                 ar.name,
                 COUNT(DISTINCT t.album_id) AS album_count,
-                COUNT(t.id) AS track_count
+                COUNT(DISTINCT t.id) AS track_count
              FROM artists ar
-             INNER JOIN tracks t ON t.artist_id = ar.id
+             INNER JOIN (
+                SELECT
+                    tr.id,
+                    tr.album_id,
+                    COALESCE(al.album_artist_id, tr.artist_id) AS primary_artist_id
+                FROM tracks tr
+                LEFT JOIN albums al ON al.id = tr.album_id
+             ) t ON t.primary_artist_id = ar.id
              GROUP BY ar.id
              ORDER BY ar.name COLLATE NOCASE ASC",
         )?;

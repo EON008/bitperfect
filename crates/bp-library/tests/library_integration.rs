@@ -326,3 +326,90 @@ fn fts5_search_and_playlists_crud_10k_scale() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn artists_index_groups_by_album_artist_and_preserves_track_credits() -> TestResult {
+    let db = LibraryDb::open_in_memory()?;
+    let root = db.add_root(Path::new("C:\\Music"))?;
+
+    let rows = [
+        (
+            "t1.flac",
+            "Solo Cut",
+            "A$AP Rocky",
+            "Don't Be Dumb",
+            "A$AP Rocky",
+        ),
+        (
+            "t2.flac",
+            "Collab One",
+            "A$AP Rocky, Doechii",
+            "Don't Be Dumb",
+            "A$AP Rocky",
+        ),
+        (
+            "t3.flac",
+            "Collab Two",
+            "A$AP Rocky, Tyler, The Creator, Jozzy",
+            "Don't Be Dumb",
+            "A$AP Rocky",
+        ),
+        (
+            "t4.flac",
+            "Own Album Cut",
+            "Tyler, The Creator",
+            "Chromakopia",
+            "Tyler, The Creator",
+        ),
+    ];
+
+    for (idx, (file, title, artist, album, album_artist)) in rows.iter().enumerate() {
+        db.upsert_track(&UpsertTrackInput {
+            root_id: Some(root.id),
+            file_path: format!("C:\\Music\\{file}"),
+            title: (*title).to_owned(),
+            artist: Some((*artist).to_owned()),
+            album: Some((*album).to_owned()),
+            album_artist: Some((*album_artist).to_owned()),
+            release_year: Some(2025),
+            track_number: Some((idx + 1) as u32),
+            disc_number: Some(1),
+            duration_ms: 180_000,
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            codec: "FLAC".to_owned(),
+            sample_format: SampleFormat::I24In32,
+            cue_sheet_id: None,
+            start_frame: 0,
+            end_frame: None,
+            cover_hash: None,
+            last_modified_ns: 1,
+            file_size: 1000,
+        })?;
+    }
+
+    let artists = db.list_artists()?;
+    let snap = db.snapshot(bp_library::models::ScanProgress::default())?;
+    assert_eq!(artists.len(), 2);
+    assert_eq!(snap.total_artists, 2);
+    assert_eq!(artists[0].name, "A$AP Rocky");
+    assert_eq!(artists[0].album_count, 1);
+    assert_eq!(artists[0].track_count, 3);
+    assert_eq!(artists[1].name, "Tyler, The Creator");
+    assert_eq!(artists[1].album_count, 1);
+    assert_eq!(artists[1].track_count, 1);
+
+    let asap_tracks = db.list_tracks_for_artist(artists[0].id)?;
+    assert_eq!(asap_tracks.len(), 3);
+    assert_eq!(
+        asap_tracks[1].artist_name.as_deref(),
+        Some("A$AP Rocky, Doechii")
+    );
+    assert_eq!(
+        asap_tracks[2].artist_name.as_deref(),
+        Some("A$AP Rocky, Tyler, The Creator, Jozzy")
+    );
+
+    Ok(())
+}
